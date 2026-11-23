@@ -12,6 +12,7 @@ def reader(operation, payload) -> dict[str, Any]:
                 {
                     "id": 1,
                     "status": 9,
+                    "timestamps": {"created": "2020-01-01T10:00:00Z"},
                     "settings": {
                         "payment_type": "cpm",
                         "placements": {"search": True, "recommendations": True},
@@ -38,6 +39,8 @@ def reader(operation, payload) -> dict[str, Any]:
                 }
             ]
         }
+    if operation == "list_cards":
+        return {"cards": [{"nmID": 10, "title": "Стеллаж", "subjectName": "Стеллажи"}]}
     if operation == "campaign_budget":
         return {"total": 246.9}
     if operation == "campaigns_budgets":
@@ -163,7 +166,7 @@ def test_portfolio_nine_campaigns_stays_below_four_kib():
     assert len(json.dumps(result, separators=(",", ":")).encode()) <= 4096
 
 
-def test_diagnose_cut_search_and_position_candidates_have_numbers():
+def test_diagnose_budget_priority_precedes_profitable_cluster_candidates():
     from wb_mcp.analytics import DiagnosePayload, diagnose
 
     def evidence(operation, payload):
@@ -205,10 +208,12 @@ def test_diagnose_cut_search_and_position_candidates_have_numbers():
         return reader(operation, payload)
 
     result = diagnose(evidence, DiagnosePayload(campaign_id=1))
-    assert result["verdict"] == "cut_search"
+    assert result["verdict"] == "budget_low"
     assert result["minus_candidates"][0]["norm_query"] == "waste"
     assert result["minus_candidates"][0]["avg_pos"] == 60
-    assert {r["metric"]: r["value"] for r in result["reasons"]}["search_spend"] == 600
+    assert result["clusters"]["junk_share_denominator"] == 600
+    assert result["metrics"]["drr"] == 10
+    assert all(r["code"] and r["evidence"] for r in result["reasons"])
 
 
 def test_date_and_batch_trust_boundaries():
