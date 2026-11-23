@@ -18,6 +18,7 @@ try:
         campaign_rows,
         mapping,
         nested_items,
+        reporting_today,
         rows,
     )
     from .wb_mcp_client import MCPClientError, WBMCPClient
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover - direct deployment entrypoint
         campaign_rows,
         mapping,
         nested_items,
+        reporting_today,
         rows,
     )
     from wb_mcp_client import MCPClientError, WBMCPClient  # type: ignore[no-redef]
@@ -48,7 +50,7 @@ def _stock_products(client: MCPCaller, today: date) -> list[dict[str, object]]:
             "wb_get_stock_products",
             {
                 "date_from": start.isoformat(),
-                "date_to": today.isoformat(),
+                "date_to": (today - timedelta(days=1)).isoformat(),
                 "stock_type": "",
                 "skip_deleted_nm": True,
                 "order_field": "stockCount",
@@ -88,7 +90,7 @@ def collect_candidates(
     db_path: str | Path = DEFAULT_DB,
     today: date | None = None,
 ) -> list[dict[str, object]]:
-    selected_date = today or date.today()
+    selected_date = today or reporting_today()
     products = _stock_products(client, selected_date)
     nm_stock: defaultdict[int, int] = defaultdict(int)
     nm_info: dict[int, dict[str, str]] = {}

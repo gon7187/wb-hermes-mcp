@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime
+from pathlib import Path
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 try:
     from .wb_mcp_client import MCPClientError, MCPToolError
 except ImportError:  # pragma: no cover - direct deployment helper
     from wb_mcp_client import MCPClientError, MCPToolError  # type: ignore[no-redef]
+
+
+def reporting_today() -> date:
+    return datetime.now(ZoneInfo("Europe/Moscow")).date()
 
 
 class MCPCaller(Protocol):
@@ -25,8 +36,55 @@ def call(
     tool: str,
     payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    arguments = {"payload": dict(payload)} if payload is not None else {}
-    return client.call_tool(tool, arguments)
+    arguments: dict[str, object] = (
+        {"payload": dict(payload)} if payload is not None else {}
+    )
+    if not tool.startswith(("wb_get_", "wb_list_")):
+        raise ValueError("Scheduled readers accept only WB data lookups")
+    arguments["detail"] = "full"
+    result = client.call_tool(tool, arguments)
+    return _complete_result(tool, result)
+
+
+def _complete_result(tool: str, result: dict[str, object]) -> dict[str, object]:
+    """Read only our private local server dumps; never compute totals from a slice."""
+    if result.get("truncated") is not True:
+        return result
+    root = (
+        Path(os.getenv("WB_MCP_DUMP_DIR", "~/.local/state/wb-mcp/dumps"))
+        .expanduser()
+        .resolve()
+    )
+    raw_path = result.get("dump_path")
+    try:
+        if not isinstance(raw_path, str):
+            raise TypeError("No dump")
+        path = Path(raw_path)
+        if (
+            path.parent.resolve() != root
+            or re.fullmatch(
+                r"[0-9]{8}T[0-9]{12}Z-" + re.escape(tool) + r"-[0-9a-f]{12}\.json",
+                path.name,
+            )
+            is None
+        ):
+            raise ValueError("Untrusted dump path")
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+                or info.st_size > 128 * 1024 * 1024
+            ):
+                raise ValueError("Unsafe dump")
+            complete = json.load(stream)
+        if not isinstance(complete, dict) or complete.get("truncated") is True:
+            raise ValueError("Incomplete dump")
+        return complete
+    except (OSError, ValueError, TypeError):
+        raise MCPToolError(kind="response_truncated", retryable=False) from None
 
 
 def call_with_retry(

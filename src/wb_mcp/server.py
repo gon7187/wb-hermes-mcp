@@ -851,15 +851,21 @@ class AuditPayload(DateRangePayload):
 
 class SearchClusterStatsPayload(DateRangePayload):
     items: list[CampaignBidsPayload] = Field(
-        min_length=1, max_length=100,
-        description="Пары campaign_id/nm_id, до 100 товаров кампаний.",
+        min_length=1,
+        max_length=60,
+        description="Пары campaign_id/nm_id, не более 60; превышение отклоняется без среза.",
     )
     view: Literal["summary", "daily"] = Field(
         default="summary",
-        description=(
-            "summary — итоги за период по каждому кластеру, по убыванию расхода "
-            "(по умолчанию); daily — полный ответ WB по дням."
-        ),
+        description="Legacy alias: daily requests raw daily statistics.",
+    )
+    aggregate: Literal["cluster", "none"] = "cluster"
+    sort: Literal["spend", "views", "clicks", "orders", "baskets", "avg_pos"] = "spend"
+    top: StrictInt = Field(default=15, ge=1, le=1000)
+    min_spend: StrictFloat | StrictInt = Field(default=0, ge=0)
+    since_order_only: StrictBool = Field(
+        default=False,
+        description="Return only clusters with at least one order in the requested period.",
     )
 
     @model_validator(mode="after")
@@ -1448,7 +1454,7 @@ class SafeFastMCP(FastMCP):
     def __init__(self, name: str) -> None:
         self._input_specs: dict[str, ToolInputSpec] = {}
         self._read_tools: set[str] = set()
-        self._profile = os.getenv("WB_MCP_TOOLSET", "full")
+        self._profile = os.getenv("WB_MCP_TOOLSET", "ads_read")
         if self._profile not in {"ads_read", "ads", "cards", "finance", "full"}:
             raise ValueError("Unknown WB_MCP_TOOLSET profile")
         super().__init__(name)
@@ -1619,6 +1625,10 @@ class SafeFastMCP(FastMCP):
             ):
                 raw = result[1]
                 raw.setdefault("closed_through", closed_through())
+                if name in self._read_tools:
+                    raw = shape_result(
+                        name, raw, read_options.detail, read_options.max_bytes
+                    )
                 return _compact_result((result[0], raw))
             return _compact_result(result)
         except Exception:  # noqa: BLE001 - MCP boundary must not echo secrets from SDK errors.
@@ -2539,46 +2549,68 @@ def _campaign_summary(raw: object) -> dict[str, object]:
     }
 
 
-def _cluster_stats_view(result: dict[str, object], view: str) -> dict[str, object]:
-    """Collapse per-day cluster rows into one total per cluster."""
-
+def _cluster_stats_view(
+    result: dict[str, object],
+    view: str,
+    *,
+    sort: str = "spend",
+    top: int = 15,
+    min_spend: float = 0,
+    since_order_only: bool = False,
+) -> dict[str, object]:
+    """Select the global top queries across all requested campaign/product pairs."""
     if view != "summary":
         return result
-    keys = ("views", "clicks", "atbs", "orders", "spend")
-    items: list[dict[str, object]] = []
+    items: list[dict[str, Any]] = []
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    total_rows = 0
     for raw_item in as_list(result.get("items")):
         item = as_map(raw_item)
-        totals: dict[str, dict[str, float]] = {}
-        for day in as_list(item.get("dailyStats")):
-            stat = as_map(as_map(day).get("stat"))
-            if not stat:
-                continue
-            query = str(stat.get("normQuery", ""))
-            acc = totals.setdefault(query, dict.fromkeys(keys, 0.0))
-            for key in keys:
-                value = stat.get(key)
-                acc[key] += float(value) if isinstance(value, int | float) else 0.0
-        clusters: list[dict[str, object]] = []
-        for query, t in sorted(totals.items(), key=lambda kv: -kv[1]["spend"]):
-            clusters.append(
-                {
-                    "normQuery": query,
-                    **{k: int(t[k]) for k in keys if k != "spend"},
-                    "spend": round(t["spend"], 2),
-                    "ctr": (
-                        round(t["clicks"] / t["views"] * 100, 2) if t["views"] else 0
-                    ),
-                    "cpo": round(t["spend"] / t["orders"]) if t["orders"] else None,
-                }
-            )
+        clusters = aggregate_clusters(dict(item))
+        total_rows += len(clusters)
+        index = len(items)
         items.append(
             {
-                "advertId": item.get("advertId"),
-                "nmId": item.get("nmId"),
-                "clusters": clusters,
+                "campaign_id": item.get("advertId", item.get("advert_id")),
+                "nm_id": item.get("nmId", item.get("nm_id")),
+                "clusters": [],
+                "total_rows": len(clusters),
+                "returned_rows": 0,
             }
         )
-    return {"items": items}
+        for row in clusters:
+            spend = row["spend"]
+            if (spend is None and min_spend > 0) or (
+                spend is not None and spend < min_spend
+            ):
+                continue
+            if since_order_only and (row["orders"] is None or row["orders"] <= 0):
+                continue
+            candidates.append((index, row))
+    candidates.sort(
+        key=lambda candidate: (
+            candidate[1][sort] is None,
+            -(candidate[1][sort] or 0),
+            str(items[candidate[0]]["campaign_id"]),
+            str(items[candidate[0]]["nm_id"]),
+            candidate[1]["norm_query"],
+        )
+    )
+    for index, row in candidates[:top]:
+        items[index]["clusters"].append(row)
+        items[index]["returned_rows"] += 1
+    return {
+        "items": items,
+        "aggregate": "cluster",
+        "sort": sort,
+        "top": top,
+        "top_scope": "request",
+        "total_rows": total_rows,
+        "matched_rows": len(candidates),
+        "returned_rows": min(top, len(candidates)),
+        "min_spend": min_spend,
+        "since_order_only": since_order_only,
+    }
 
 
 def _spend_history_view(result: dict[str, object], view: str) -> dict[str, object]:
@@ -3487,7 +3519,7 @@ def create_server(
         name="wb_get_search_cluster_stats",
         description=(
             "Возвращает дневную статистику поисковых кластеров WB за период "
-            "для до 100 пар campaign_id/nm_id. Только чтение, CPM/CPC. "
+            "для до 60 пар campaign_id/nm_id. Только чтение, CPM/CPC. "
             "Используйте для оценки показов, расхода и конверсий конкретных фраз."
         ),
         annotations=READ_ANNOTATIONS,
@@ -3499,10 +3531,22 @@ def create_server(
             return _validation_error()
         arguments = _as_payload(parsed)
         view = str(arguments.pop("view", "summary"))
+        aggregate = arguments.pop("aggregate", "cluster")
+        sort = str(arguments.pop("sort", "spend"))
+        top = cast(int, arguments.pop("top", 15))
+        min_spend = float(cast(float | int, arguments.pop("min_spend", 0)))
+        since_order_only = bool(arguments.pop("since_order_only", False))
         result = read_tool("search_cluster_stats", arguments)
         if result.get("ok") is False:
             return result
-        return _cluster_stats_view(result, view)
+        return _cluster_stats_view(
+            result,
+            "daily" if aggregate == "none" else view,
+            sort=sort,
+            top=top,
+            min_spend=min_spend,
+            since_order_only=since_order_only,
+        )
 
     @mcp.tool(
         name="wb_get_search_clusters",

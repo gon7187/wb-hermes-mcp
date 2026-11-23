@@ -7,12 +7,12 @@ from datetime import date
 from pathlib import Path
 
 from automation import (
-    wb_common,
     wb_adv_stats_cache,
     wb_adv_today_live,
     wb_budget_dashboard,
     wb_camp_health,
     wb_camp_monitor,
+    wb_common,
     wb_create_camp,
     wb_low_stock_monitor,
     wb_new_stock_detector,
@@ -520,7 +520,7 @@ def test_low_stock_candidates_are_read_only(tmp_path: Path) -> None:
     candidates = wb_low_stock_monitor.collect_candidates(
         client,
         db_path=db_path,
-        today=date.today(),
+        today=wb_common.reporting_today(),
     )
     assert candidates[0]["adverts"] == [
         {
@@ -572,3 +572,58 @@ def test_migrated_sources_do_not_reference_the_legacy_secret_store() -> None:
     assert "Authorization" not in rendered
     assert "wb_plan_" not in rendered
     assert "wb_apply_change" not in rendered
+
+
+def test_automation_requests_full_raw_shapes_and_recovers_private_dumps(
+    tmp_path, monkeypatch
+) -> None:
+    from wb_mcp.shaping import shape_result
+
+    monkeypatch.setenv("WB_MCP_DUMP_DIR", str(tmp_path))
+    raw = {
+        "data": [
+            {"advertId": i, "days": [{"sum": 1}], "description": "x" * 100}
+            for i in range(100)
+        ]
+    }
+    shaped = shape_result("wb_get_campaign_stats", raw, "full", 1024)
+    assert shaped["truncated"] is True
+    client = FakeClient({"wb_get_campaign_stats": [shaped]})
+    complete = wb_common.call_with_retry(
+        client, "wb_get_campaign_stats", {"campaign_ids": [1]}
+    )
+    assert len(wb_common.data_rows(complete)) == 100
+    assert client.calls[0][1]["detail"] == "full"
+    assert wb_common.data_rows(complete)[0]["days"] == [{"sum": 1}]
+
+
+def test_automation_refuses_untrusted_or_unavailable_dump_without_retry(
+    tmp_path, monkeypatch
+) -> None:
+    import pytest
+
+    monkeypatch.setenv("WB_MCP_DUMP_DIR", str(tmp_path))
+    for dump in ("/etc/passwd", str(tmp_path / "missing.json")):
+        client = FakeClient(
+            {"wb_list_sales": [{"truncated": True, "dump_path": dump, "data": []}]}
+        )
+        with pytest.raises(MCPToolError) as caught:
+            wb_common.call_with_retry(client, "wb_list_sales")
+        assert caught.value.kind == "response_truncated"
+        assert caught.value.retryable is False
+        assert len(client.calls) == 1
+
+
+def test_today_script_explicitly_opts_into_live_stats() -> None:
+    client = FakeClient(
+        {
+            "wb_list_campaigns": [campaign_fixture()],
+            "wb_get_campaign_stats": [{"data": []}],
+        }
+    )
+    wb_adv_today_live.build_summary(
+        client, target_date=date(2026, 7, 23), sleep=lambda _: None
+    )
+    arguments = client.calls[-1][1]
+    assert arguments["detail"] == "full"
+    assert wb_common.mapping(arguments["payload"])["include_today"] is True

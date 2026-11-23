@@ -1,13 +1,12 @@
-import anyio
 import json
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TextIO, cast
 
+import anyio
 import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,30 +27,28 @@ async def test_stdio_entrypoint_performs_mcp_handshake_and_advertises_tools() ->
         env={"WB_API_TOKEN": "test-token", "PYTHONPATH": str(PROJECT_ROOT / "src")},
     )
     with NamedTemporaryFile(mode="w+", encoding="utf-8") as stderr:
-        async with stdio_client(parameters, errlog=cast(TextIO, stderr)) as (
-            read,
-            write,
+        async with (
+            stdio_client(parameters, errlog=cast(TextIO, stderr)) as (
+                read,
+                write,
+            ),
+            ClientSession(read, write) as client,
         ):
-            async with ClientSession(read, write) as client:
-                with anyio.fail_after(10):
-                    await client.initialize()
-                    tools = await client.list_tools()
+            with anyio.fail_after(10):
+                await client.initialize()
+                tools = await client.list_tools()
 
         stderr.seek(0)
         stderr_output = stderr.read()
 
     names = {tool.name for tool in tools.tools}
-    assert len(names) == 66
+    assert len(names) <= 22
+    assert "wb_plan_update_cards" not in names
     assert "wb_get_search_cluster_stats" in names
     assert {
-        "wb_get_seller_profile",
-        "wb_list_cards",
+        "wb_list_campaigns",
         "wb_get_campaign_stats",
-        "wb_get_balance",
-        "wb_list_feedbacks",
-        "wb_plan_set_prices",
-        "wb_plan_update_bids",
-        "wb_apply_change",
+        "wb_get_search_cluster_stats",
     } <= names
     # FastMCP may log normal protocol activity to stderr; stdout still completed
     # a valid MCP handshake above.  Neither errors nor the runtime credential may leak.

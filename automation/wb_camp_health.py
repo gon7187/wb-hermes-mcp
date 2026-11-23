@@ -19,6 +19,7 @@ try:
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
     )
     from .wb_mcp_client import MCPClientError, WBMCPClient
 except ImportError:  # pragma: no cover - direct deployment entrypoint
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - direct deployment entrypoint
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
     )
     from wb_mcp_client import MCPClientError, WBMCPClient  # type: ignore[no-redef]
 
@@ -53,7 +55,7 @@ def collect_health(
     today: date | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> HealthResult:
-    selected_date = today or date.today()
+    selected_date = today or reporting_today()
     campaigns: list[dict[str, object]] = []
     for status in (9, 11):
         campaigns.extend(
@@ -73,7 +75,7 @@ def collect_health(
         "wb_get_campaign_spend_history",
         {
             "date_from": (selected_date - timedelta(days=14)).isoformat(),
-            "date_to": selected_date.isoformat(),
+            "date_to": (selected_date - timedelta(days=1)).isoformat(),
         },
         sleep=sleep,
     )
@@ -135,7 +137,7 @@ def collect_health(
             {
                 "campaign_ids": batch,
                 "date_from": (selected_date - timedelta(days=STATS_DAYS)).isoformat(),
-                "date_to": selected_date.isoformat(),
+                "date_to": (selected_date - timedelta(days=1)).isoformat(),
             },
             sleep=sleep,
         )
