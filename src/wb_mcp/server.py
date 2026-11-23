@@ -526,7 +526,7 @@ class PriceItem(PayloadModel):
 class SetPricesPayload(PayloadModel):
     items: list[PriceItem] = Field(
         max_length=1000,
-        description="До 1000 цен или скидок; пустой список допустим для dry confirmation flow.",
+        description="До 1000 цен или скидок; пустой список возвращает no_change без подтверждения.",
         examples=[[{"nmID": 123456789, "price": 999, "discount": 10}]],
     )
 
@@ -1814,11 +1814,18 @@ def _plan_summary(operation: str, payload: Mapping[str, object]) -> dict[str, ob
         if key in payload
         if (target := _safe_summary_target(key, payload[key])) is not None
     ]
-    return {
-        "operation": operation,
-        "targets": targets,
-        "payload": _safe_plan_payload(payload),
-    }
+    summary: dict[str, object] = {"operation": operation}
+    if targets:
+        summary["targets"] = targets
+    # The placements schema contains only validated IDs and switches.
+    safe_payload = (
+        dict(payload)
+        if operation == "update_placements"
+        else _safe_plan_payload(payload)
+    )
+    if safe_payload:
+        summary["payload"] = safe_payload
+    return summary
 
 
 def _as_payload(model: BaseModel) -> dict[str, object]:
@@ -3322,6 +3329,8 @@ def create_server(
         parsed = _parse_payload(payload, SetPricesPayload, optional=False)
         if parsed is None:
             return _validation_error()
+        if not cast(SetPricesPayload, parsed).items:
+            return {"ok": True, "status": "no_change"}
         return plan_tool("set_prices", _as_payload(parsed))
 
     @mcp.tool(
