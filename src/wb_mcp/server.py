@@ -6,8 +6,11 @@ import json
 import os
 import time
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
+from importlib.metadata import version
 from typing import Any, Final, Literal, Protocol, cast
 
 from mcp import types as mcp_types
@@ -27,8 +30,19 @@ from pydantic import (
 
 from .audit import as_list, as_map
 from .audit import audit as run_audit
-from .changes import ChangePlan, ChangeStore, ConfirmationError
+from .changes import ChangePlan, ChangeStore, ConfirmationError, ConfirmationExpired
 from .gateway import WBError, WildberriesGateway
+from .shaping import aggregate_clusters, closed_date, closed_through, shape_result
+from .writes import (
+    STATUS_WAIT_LIMIT,
+    TOOL_DEADLINE,
+    WriteExecutor,
+    WriteLedger,
+    minus_pairs,
+    redact,
+    remaining_seconds,
+    rows,
+)
 
 
 class Gateway(Protocol):
@@ -724,16 +738,24 @@ class CampaignStatsPayload(PayloadModel):
         examples=[[123456]],
     )
     date_from: date = Field(
-        description="Начало периода статистики.", examples=["2026-07-01"]
+        default_factory=lambda: closed_date() - timedelta(days=6),
+        description="Начало периода статистики.",
+        examples=["2026-07-01"],
     )
     date_to: date = Field(
-        description="Конец периода статистики.", examples=["2026-07-02"]
+        default_factory=closed_date,
+        description="Конец периода статистики.",
+        examples=["2026-07-02"],
+    )
+    include_today: StrictBool = Field(
+        default=False,
+        description="Explicit live-statistics opt-in for today; future days remain forbidden.",
     )
     view: Literal["summary", "daily", "full"] = Field(
-        default="daily",
+        default="summary",
         description=(
-            "Объём ответа: summary — только итоги кампаний, daily — дни без "
-            "разбивки по платформам (по умолчанию), full — полный ответ WB."
+            "Объём ответа: summary — итоги кампаний (по умолчанию), daily — дни без "
+            "разбивки по платформам, full — полный ответ WB."
         ),
     )
 
@@ -741,6 +763,13 @@ class CampaignStatsPayload(PayloadModel):
     def check_period(self) -> CampaignStatsPayload:
         if self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
+        last_closed = closed_date()
+        if self.date_to > last_closed and not (
+            self.include_today and self.date_to == last_closed + timedelta(days=1)
+        ):
+            raise ValueError(
+                "Statistics must end no later than yesterday; include_today explicitly permits today only"
+            )
         return self
 
 
@@ -772,11 +801,31 @@ class SearchClustersPayload(CampaignBidsPayload):
 
 
 class DateRangePayload(PayloadModel):
-    date_from: date = Field(description="Начало периода.", examples=["2026-07-01"])
-    date_to: date = Field(description="Конец периода.", examples=["2026-07-02"])
+    date_from: date = Field(
+        default_factory=lambda: closed_date() - timedelta(days=6),
+        description="Начало периода.",
+        examples=["2026-07-01"],
+    )
+    date_to: date = Field(
+        default_factory=closed_date,
+        description="Конец периода.",
+        examples=["2026-07-02"],
+    )
 
     @model_validator(mode="after")
     def check_date_range(self) -> DateRangePayload:
+        if self.date_from > self.date_to:
+            raise ValueError("date_from must not be after date_to")
+        if self.date_to > closed_date():
+            raise ValueError("Statistics must end no later than yesterday")
+        return self
+
+
+class JournalDateRangePayload(DateRangePayload):
+    date_to: date = Field(default_factory=lambda: closed_date() + timedelta(days=1))
+
+    @model_validator(mode="after")
+    def check_date_range(self) -> JournalDateRangePayload:
         if self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -802,15 +851,21 @@ class AuditPayload(DateRangePayload):
 
 class SearchClusterStatsPayload(DateRangePayload):
     items: list[CampaignBidsPayload] = Field(
-        min_length=1, max_length=100,
-        description="Пары campaign_id/nm_id, до 100 товаров кампаний.",
+        min_length=1,
+        max_length=60,
+        description="Пары campaign_id/nm_id, не более 60; превышение отклоняется без среза.",
     )
     view: Literal["summary", "daily"] = Field(
         default="summary",
-        description=(
-            "summary — итоги за период по каждому кластеру, по убыванию расхода "
-            "(по умолчанию); daily — полный ответ WB по дням."
-        ),
+        description="Legacy alias: daily requests raw daily statistics.",
+    )
+    aggregate: Literal["cluster", "none"] = "cluster"
+    sort: Literal["spend", "views", "clicks", "orders", "baskets", "avg_pos"] = "spend"
+    top: StrictInt = Field(default=15, ge=1, le=1000)
+    min_spend: StrictFloat | StrictInt = Field(default=0, ge=0)
+    since_order_only: StrictBool = Field(
+        default=False,
+        description="Return only clusters with at least one order in the requested period.",
     )
 
     @model_validator(mode="after")
@@ -1024,9 +1079,23 @@ class CampaignUpdatePayload(PayloadModel):
         return self
 
 
-class CampaignBid(PayloadModel):
+class RubleBid(PayloadModel):
+    bid_rub: StrictFloat | StrictInt = Field(
+        gt=0,
+        allow_inf_nan=False,
+        description="Ставка в рублях, до двух знаков после запятой.",
+    )
+
+    @model_validator(mode="after")
+    def check_precision(self) -> RubleBid:
+        kopecks = Decimal(str(self.bid_rub)) * 100
+        if kopecks != kopecks.to_integral_value():
+            raise ValueError("bid_rub must have at most two decimal places")
+        return self
+
+
+class CampaignBid(RubleBid):
     nm_id: StrictInt = Field(description="Артикул WB.")
-    bid_kopecks: StrictInt = Field(ge=0, description="Ставка в копейках.")
     placement: Literal["search", "recommendations", "combined"] = Field(
         description="Место показа ставки."
     )
@@ -1058,16 +1127,11 @@ class ClusterPairsPayload(PayloadModel):
         return self
 
 
-class ClusterBid(PayloadModel):
+class ClusterBid(RubleBid):
     campaign_id: StrictInt = Field(description="ID кампании WB.", examples=[123456])
     nm_id: StrictInt = Field(description="Артикул WB в кампании.", examples=[987654321])
     norm_query: StrictStr = Field(
         min_length=1, description="Поисковый кластер.", examples=["кресло"]
-    )
-    bid: StrictInt = Field(
-        gt=0,
-        description="Ставка кластера в РУБЛЯХ за 1000 показов (не в копейках).",
-        examples=[490],
     )
 
 
@@ -1089,7 +1153,7 @@ class CampaignPlacements(PayloadModel):
 
 class UpdatePlacementsPayload(PayloadModel):
     campaigns: list[CampaignPlacements] = Field(
-        min_length=1,
+        min_length=0,
         max_length=50,
         description="Кампании и их зоны показа, до 50 за вызов.",
     )
@@ -1112,6 +1176,7 @@ class ResetClusterBidsPayload(PayloadModel):
 
 
 class MinusPhrasesPayload(CampaignBidsPayload):
+    confirm_replace: StrictBool = False
     phrases: list[StrictStr] = Field(
         max_length=1000,
         description=(
@@ -1130,6 +1195,8 @@ class MinusPhrasesPayload(CampaignBidsPayload):
 
     @model_validator(mode="after")
     def phrases_for_merge(self) -> MinusPhrasesPayload:
+        if self.mode == "replace" and not self.confirm_replace:
+            raise ValueError("replace requires confirm_replace=true")
         if self.mode != "replace" and not self.phrases:
             raise ValueError("add/remove need at least one phrase")
         return self
@@ -1170,6 +1237,7 @@ class ChatMessagePayload(PayloadModel):
 
 
 class CampaignBudgetDepositPayload(CampaignIdPayload):
+    idempotency_key: StrictStr = Field(min_length=1, max_length=200)
     amount: StrictInt = Field(
         ge=1000,
         description="Сумма пополнения в рублях, не меньше 1000.",
@@ -1233,6 +1301,7 @@ def _execution_error() -> dict[str, object]:
 
 
 def _safe_call_result(error: dict[str, object]) -> mcp_types.CallToolResult:
+    error.setdefault("closed_through", closed_through())
     return mcp_types.CallToolResult(
         content=[
             mcp_types.TextContent(
@@ -1297,12 +1366,121 @@ def _compact_result(result: Any) -> Any:
     return result
 
 
+_DRY_RUN: ContextVar[bool] = ContextVar("wb_dry_run", default=False)
+
+_ADS_READ_TOOLS = frozenset(
+    {
+        "wb_list_campaigns",
+        "wb_get_campaign_counts",
+        "wb_get_campaign_stats",
+        "wb_get_campaign_spend_history",
+        "wb_get_minimum_campaign_bids",
+        "wb_get_campaign_budget",
+        "wb_get_search_cluster_stats",
+        "wb_get_search_clusters",
+        "wb_get_minus_phrases",
+        "wb_get_cluster_bids",
+        "wb_get_adv_balance",
+        "wb_portfolio_overview",
+        "wb_campaign_diagnose",
+        "wb_get_campaigns_budgets",
+        "wb_spend_forecast",
+        "wb_get_card",
+        "wb_get_stocks_by_nm",
+        "wb_get_warehouses",
+        "wb_changes_journal",
+        "wb_request_log",
+        "wb_audit_campaigns",
+        "wb_get_campaign_bids",
+    }
+)
+_ADS_WRITE_TOOLS = frozenset(
+    {
+        "wb_plan_update_campaign",
+        "wb_plan_update_bids",
+        "wb_plan_update_minus_phrases",
+        "wb_plan_update_placements",
+        "wb_plan_update_cluster_bids",
+        "wb_plan_reset_cluster_bids",
+        "wb_plan_deposit_campaign_budget",
+        "wb_apply_change",
+        "wb_apply_changes",
+        "wb_describe_operation",
+        "wb_get_campaign",
+        "wb_get_budget_deposits",
+    }
+)
+
+
+def _profile_includes(profile: str, name: str) -> bool:
+    if profile == "full":
+        return True
+    if profile in {"ads_read", "ads"}:
+        return name in _ADS_READ_TOOLS or (
+            profile == "ads" and name in _ADS_WRITE_TOOLS
+        )
+    common = {
+        "wb_describe_operation",
+        "wb_apply_change",
+        "wb_apply_changes",
+        "wb_request_log",
+        "wb_changes_journal",
+    }
+    if name in common:
+        return True
+    if profile == "cards":
+        return any(
+            part in name
+            for part in ("card", "media", "price", "stock", "warehouse", "tag")
+        )
+    return name in {
+        "wb_get_balance",
+        "wb_list_financial_documents",
+        "wb_list_sales",
+        "wb_get_budget_deposits",
+        "wb_get_adv_balance",
+    }
+
+
+class ReadOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    detail: Literal["compact", "summary", "full"] = "compact"
+    max_bytes: int = Field(default=20000, ge=1024)
+
+
 class SafeFastMCP(FastMCP):
     """FastMCP with an explicit raw-input boundary before Pydantic dispatch."""
 
     def __init__(self, name: str) -> None:
         self._input_specs: dict[str, ToolInputSpec] = {}
+        self._read_tools: set[str] = set()
+        self._profile = os.getenv("WB_MCP_TOOLSET", "ads_read")
+        if self._profile not in {"ads_read", "ads", "cards", "finance", "full"}:
+            raise ValueError("Unknown WB_MCP_TOOLSET profile")
         super().__init__(name)
+        self._mcp_server.version = version("wb-hermes-mcp")
+
+    def tool(self, *args: Any, **kwargs: Any) -> Any:
+        name = kwargs.get("name", "")
+        if not _profile_includes(self._profile, name):
+            return lambda function: function
+        annotations = kwargs.get("annotations")
+        if annotations is not None and annotations.readOnlyHint:
+            self._read_tools.add(name)
+        return super().tool(*args, **kwargs)
+
+    def _public_schema(self, name: str, schema: dict[str, Any]) -> dict[str, Any]:
+        schema = json.loads(json.dumps(schema))
+        fields: dict[str, Any] = {}
+        if name in self._read_tools:
+            fields = ReadOptions.model_json_schema()["properties"]
+        elif name.startswith("wb_plan_"):
+            fields = {"dry_run": {"type": "boolean", "default": False}}
+        schema.setdefault("properties", {}).update(fields)
+        payload = schema["properties"].get("payload")
+        if isinstance(payload, dict):
+            payload.setdefault("properties", {}).update(fields)
+        return _strip_titles(schema)
 
     def register_payload_input(
         self,
@@ -1340,10 +1518,11 @@ class SafeFastMCP(FastMCP):
         return [
             tool.model_copy(
                 update={
-                    "inputSchema": _strip_titles(
+                    "inputSchema": self._public_schema(
+                        tool.name,
                         self._input_specs[tool.name].schema
                         if tool.name in self._input_specs
-                        else tool.inputSchema
+                        else tool.inputSchema,
                     )
                 }
             )
@@ -1351,18 +1530,112 @@ class SafeFastMCP(FastMCP):
         ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if not _profile_includes(self._profile, name):
+            return _safe_call_result(_validation_error())
+        arguments = dict(arguments)
         spec = self._input_specs.get(name)
+        options: dict[str, Any] = {}
+        option_names = (
+            ("detail", "max_bytes")
+            if name in self._read_tools
+            else (("dry_run",) if name.startswith("wb_plan_") else ())
+        )
+        payload = arguments.get("payload")
+        if isinstance(payload, dict):
+            payload = dict(payload)
+            arguments["payload"] = payload
+        for key in option_names:
+            if key in arguments:
+                options[key] = arguments.pop(key)
+            if isinstance(payload, dict) and key in payload:
+                value = payload.pop(key)
+                if key in options and value != options[key]:
+                    return _safe_call_result(_validation_error())
+                options[key] = value
+        if (
+            "detail" not in options
+            and isinstance(payload, dict)
+            and payload.get("view") in {"full", "daily"}
+        ):
+            options["detail"] = "full"
+        if name in {
+            "wb_get_search_cluster_stats",
+            "wb_get_minus_phrases",
+            "wb_get_cluster_bids",
+        } and isinstance(payload, dict):
+            pairs = payload.get("items")
+            if isinstance(pairs, list) and len(pairs) > 60:
+                return _safe_call_result(
+                    {
+                        "ok": False,
+                        "error": {
+                            "kind": "limit_exceeded",
+                            "message": "At most 60 campaign/product pairs are allowed; split the request.",
+                            "limit": 60,
+                            "received": len(pairs),
+                            "retryable": False,
+                        },
+                    }
+                )
+        try:
+            read_options = (
+                ReadOptions.model_validate(options)
+                if name in self._read_tools
+                else ReadOptions()
+            )
+            if "dry_run" in options and type(options["dry_run"]) is not bool:
+                return _safe_call_result(_validation_error())
+        except ValidationError:
+            return _safe_call_result(_validation_error())
         if spec is not None and (
             any(key not in spec.allowed_root_fields for key in arguments)
             or any(key not in arguments for key in spec.required_root_fields)
         ):
             return _safe_call_result(_validation_error())
+        # Legacy explicit views remain supported; detail=full requests raw WB data.
+        if (
+            name in self._read_tools
+            and spec is not None
+            and "view" in spec.model.model_fields
+        ):
+            if payload is None and spec.payload_optional:
+                payload = {}
+                arguments["payload"] = payload
+            if isinstance(payload, dict) and "view" not in payload:
+                if read_options.detail == "full":
+                    payload["view"] = (
+                        "daily" if name == "wb_get_search_cluster_stats" else "full"
+                    )
+                elif name == "wb_get_campaign_stats":
+                    payload["view"] = "summary"
         if spec is not None and not self._valid_input(spec, arguments):
             return _safe_call_result(_validation_error())
+        dry_token = _DRY_RUN.set(options.get("dry_run", False))
+        deadline_token = TOOL_DEADLINE.set(
+            time.monotonic() + 50
+            if name in {"wb_apply_change", "wb_apply_changes"}
+            else None
+        )
         try:
-            return _compact_result(await super().call_tool(name, arguments))
-        except Exception:
+            result = await super().call_tool(name, arguments)
+            if (
+                isinstance(result, tuple)
+                and len(result) == 2
+                and isinstance(result[1], dict)
+            ):
+                raw = result[1]
+                raw.setdefault("closed_through", closed_through())
+                if name in self._read_tools:
+                    raw = shape_result(
+                        name, raw, read_options.detail, read_options.max_bytes
+                    )
+                return _compact_result((result[0], raw))
+            return _compact_result(result)
+        except Exception:  # noqa: BLE001 - MCP boundary must not echo secrets from SDK errors.
             return _safe_call_result(_execution_error())
+        finally:
+            _DRY_RUN.reset(dry_token)
+            TOOL_DEADLINE.reset(deadline_token)
 
     @staticmethod
     def _valid_input(spec: ToolInputSpec, arguments: Mapping[str, object]) -> bool:
@@ -1425,7 +1698,15 @@ _SUMMARY_ID_LIST_FIELDS = frozenset(
     {"campaign_ids", "chrt_ids", "nm_ids", "order_ids", "warehouse_ids"}
 )
 _SUMMARY_OBJECT_LIST_FIELDS: dict[str, tuple[str, ...]] = {
-    "bids": ("nm_id", "bid_kopecks", "placement"),
+    "bids": (
+        "campaign_id",
+        "nm_id",
+        "bid_rub",
+        "bid_kopecks",
+        "bid",
+        "placement",
+        "norm_query",
+    ),
     "cards": ("nmID",),
     "items": ("nmID", "price", "discount"),
     "stocks": ("chrtId", "amount"),
@@ -1471,7 +1752,7 @@ def _safe_summary_items(
     if not isinstance(value, list):
         return []
     result: list[dict[str, object]] = []
-    for item in value[:_SUMMARY_MAX_ITEMS]:
+    for item in value:
         if not isinstance(item, Mapping):
             continue
         safe_item = {
@@ -1496,7 +1777,7 @@ def _safe_plan_payload(payload: Mapping[str, object]) -> dict[str, object]:
             continue
         if key in _SUMMARY_ID_LIST_FIELDS:
             if isinstance(value, list) and all(type(item) is int for item in value):
-                result[key] = value[:_SUMMARY_MAX_ITEMS]
+                result[key] = value
                 if len(value) > _SUMMARY_MAX_ITEMS:
                     result[f"{key}_count"] = len(value)
             continue
@@ -1522,7 +1803,7 @@ def _safe_summary_target(key: str, value: object) -> dict[str, object] | None:
     if type(value) is int:
         return {key: value}
     if key == "supply_id" and isinstance(value, str) and value.startswith("WB-"):
-        return {key: value[:128]}
+        return {key: value}
     return None
 
 
@@ -1554,8 +1835,13 @@ def _gateway_error(error: WBError) -> dict[str, object]:
 def _confirmation_error(error: ConfirmationError) -> dict[str, object]:
     return {
         "ok": False,
+        "expired": isinstance(error, ConfirmationExpired),
+        "hint": "создай заново"
+        if isinstance(error, ConfirmationExpired)
+        else str(error),
         "error": {
             "kind": "confirmation_error",
+            "expired": isinstance(error, ConfirmationExpired),
             "message": str(error),
             "retryable": False,
         },
@@ -1694,7 +1980,13 @@ _PUBLIC_OPERATION_HELP: dict[str, dict[str, object]] = {
     "wb_get_search_cluster_stats": {
         "description": "Дневная статистика поисковых кластеров, CPM/CPC, только чтение.",
         "required_payload_keys": ["date_from", "date_to", "items"],
-        "example": {"payload": {"date_from": "2026-09-21", "date_to": "2026-09-22", "items": [{"campaign_id": 123456, "nm_id": 987654321}]}},
+        "example": {
+            "payload": {
+                "date_from": "2026-09-21",
+                "date_to": "2026-09-22",
+                "items": [{"campaign_id": 123456, "nm_id": 987654321}],
+            }
+        },
         "mutation": False,
         "plan_then_apply": False,
     },
@@ -1711,14 +2003,18 @@ _PUBLIC_OPERATION_HELP: dict[str, dict[str, object]] = {
             "wb_plan_update_minus_phrases: запись заменяет список целиком."
         ),
         "required_payload_keys": ["items"],
-        "example": {"payload": {"items": [{"campaign_id": 123456, "nm_id": 987654321}]}},
+        "example": {
+            "payload": {"items": [{"campaign_id": 123456, "nm_id": 987654321}]}
+        },
         "mutation": False,
         "plan_then_apply": False,
     },
     "wb_get_cluster_bids": {
         "description": "Возвращает персональные ставки кластеров кампании.",
         "required_payload_keys": ["items"],
-        "example": {"payload": {"items": [{"campaign_id": 123456, "nm_id": 987654321}]}},
+        "example": {
+            "payload": {"items": [{"campaign_id": 123456, "nm_id": 987654321}]}
+        },
         "mutation": False,
         "plan_then_apply": False,
     },
@@ -1778,7 +2074,7 @@ _PUBLIC_OPERATION_HELP: dict[str, dict[str, object]] = {
                         "campaign_id": 123456,
                         "nm_id": 987654321,
                         "norm_query": "кресло",
-                        "bid": 490,
+                        "bid_rub": 490,
                     }
                 ]
             }
@@ -1931,9 +2227,7 @@ _PUBLIC_OPERATION_HELP: dict[str, dict[str, object]] = {
         "example": {
             "payload": {
                 "campaign_id": 123456,
-                "bids": [
-                    {"nm_id": 987654321, "bid_kopecks": 10000, "placement": "search"}
-                ],
+                "bids": [{"nm_id": 987654321, "bid_rub": 100, "placement": "search"}],
             }
         },
         "mutation": True,
@@ -2199,6 +2493,71 @@ _PUBLIC_OPERATION_HELP.update(
 )
 
 
+_PUBLIC_OPERATION_HELP.update(
+    {
+        "wb_portfolio_overview": _public_help(
+            "Сводка кампаний: расход, заказы, выручка, ДРР, ставки и бюджеты; закрытые даты.",
+            [],
+            {"payload": {"campaign_ids": [123456]}},
+        ),
+        "wb_campaign_diagnose": _public_help(
+            "Диагноз кампании с числовыми причинами и явными порогами, без записи.",
+            ["campaign_id"],
+            {"payload": {"campaign_id": 123456, "days": 7}},
+        ),
+        "wb_get_campaigns_budgets": _public_help(
+            "Свежие бюджеты до 50 кампаний без кэша.",
+            ["ids"],
+            {"payload": {"ids": [123456]}},
+        ),
+        "wb_spend_forecast": _public_help(
+            "Линейный прогноз расхода по закрытым дням и срок исчерпания бюджетов.",
+            [],
+            {"payload": {"days": 7}},
+        ),
+        "wb_get_card": _public_help(
+            "Карточка по nm_id с размерами chrtID и ценами; отсутствующие поля null.",
+            ["nm_id"],
+            {"payload": {"nm_id": 987654321}},
+        ),
+        "wb_get_stocks_by_nm": _public_help(
+            "FBS-остатки по nm_ids с разрешением размеров; warehouse необязателен.",
+            ["nm_ids"],
+            {"payload": {"nm_ids": [987654321]}},
+        ),
+        "wb_get_warehouses": _public_help(
+            "Склады продавца с id, названием, office и типом доставки.", [], {}
+        ),
+        "wb_changes_journal": _public_help(
+            "Локальный журнал действий с before/after и подтверждением WB, включая сегодня.",
+            [],
+            {"payload": {"date_from": "2026-11-23", "date_to": "2026-11-23"}},
+        ),
+        "wb_request_log": _public_help(
+            "Локальный JSONL-журнал HTTP-запросов за date, включая сегодня, без токена.",
+            ["date"],
+            {"date": "2026-11-23"},
+        ),
+    }
+)
+# Statistics dates are optional and default to seven closed Moscow reporting days.
+for _help_name, _required_keys in {
+    "wb_get_campaign_stats": ["campaign_ids"],
+    "wb_get_search_cluster_stats": ["items"],
+    "wb_get_campaign_spend_history": [],
+    "wb_get_budget_deposits": [],
+    "wb_audit_campaigns": [],
+    "wb_get_sales_funnel": ["nm_ids"],
+    "wb_get_search_queries": ["nm_ids"],
+    "wb_get_stock_analytics": ["nm_ids"],
+    "wb_get_stock_products": [],
+}.items():
+    _PUBLIC_OPERATION_HELP[_help_name]["required_payload_keys"] = _required_keys
+_PUBLIC_OPERATION_HELP["wb_get_search_cluster_stats"]["description"] = (
+    "До 60 уникальных пар; aggregate=cluster, sort=spend, top=15, min_spend=0, since_order_only=false; поля norm_query/views/clicks/ctr/spend/orders/baskets/avg_pos/junk."
+)
+
+
 def _operation_help(tool_name: str) -> dict[str, object] | None:
     details = _PUBLIC_OPERATION_HELP.get(tool_name)
     if details is None:
@@ -2237,46 +2596,68 @@ def _campaign_summary(raw: object) -> dict[str, object]:
     }
 
 
-def _cluster_stats_view(result: dict[str, object], view: str) -> dict[str, object]:
-    """Collapse per-day cluster rows into one total per cluster."""
-
+def _cluster_stats_view(
+    result: dict[str, object],
+    view: str,
+    *,
+    sort: str = "spend",
+    top: int = 15,
+    min_spend: float = 0,
+    since_order_only: bool = False,
+) -> dict[str, object]:
+    """Select the global top queries across all requested campaign/product pairs."""
     if view != "summary":
         return result
-    keys = ("views", "clicks", "atbs", "orders", "spend")
-    items: list[dict[str, object]] = []
+    items: list[dict[str, Any]] = []
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    total_rows = 0
     for raw_item in as_list(result.get("items")):
         item = as_map(raw_item)
-        totals: dict[str, dict[str, float]] = {}
-        for day in as_list(item.get("dailyStats")):
-            stat = as_map(as_map(day).get("stat"))
-            if not stat:
-                continue
-            query = str(stat.get("normQuery", ""))
-            acc = totals.setdefault(query, dict.fromkeys(keys, 0.0))
-            for key in keys:
-                value = stat.get(key)
-                acc[key] += float(value) if isinstance(value, int | float) else 0.0
-        clusters: list[dict[str, object]] = []
-        for query, t in sorted(totals.items(), key=lambda kv: -kv[1]["spend"]):
-            clusters.append(
-                {
-                    "normQuery": query,
-                    **{k: int(t[k]) for k in keys if k != "spend"},
-                    "spend": round(t["spend"], 2),
-                    "ctr": (
-                        round(t["clicks"] / t["views"] * 100, 2) if t["views"] else 0
-                    ),
-                    "cpo": round(t["spend"] / t["orders"]) if t["orders"] else None,
-                }
-            )
+        clusters = aggregate_clusters(dict(item))
+        total_rows += len(clusters)
+        index = len(items)
         items.append(
             {
-                "advertId": item.get("advertId"),
-                "nmId": item.get("nmId"),
-                "clusters": clusters,
+                "campaign_id": item.get("advertId", item.get("advert_id")),
+                "nm_id": item.get("nmId", item.get("nm_id")),
+                "clusters": [],
+                "total_rows": len(clusters),
+                "returned_rows": 0,
             }
         )
-    return {"items": items}
+        for row in clusters:
+            spend = row["spend"]
+            if (spend is None and min_spend > 0) or (
+                spend is not None and spend < min_spend
+            ):
+                continue
+            if since_order_only and (row["orders"] is None or row["orders"] <= 0):
+                continue
+            candidates.append((index, row))
+    candidates.sort(
+        key=lambda candidate: (
+            candidate[1][sort] is None,
+            -(candidate[1][sort] or 0),
+            str(items[candidate[0]]["campaign_id"]),
+            str(items[candidate[0]]["nm_id"]),
+            candidate[1]["norm_query"],
+        )
+    )
+    for index, row in candidates[:top]:
+        items[index]["clusters"].append(row)
+        items[index]["returned_rows"] += 1
+    return {
+        "items": items,
+        "aggregate": "cluster",
+        "sort": sort,
+        "top": top,
+        "top_scope": "request",
+        "total_rows": total_rows,
+        "matched_rows": len(candidates),
+        "returned_rows": min(top, len(candidates)),
+        "min_spend": min_spend,
+        "since_order_only": since_order_only,
+    }
 
 
 def _spend_history_view(result: dict[str, object], view: str) -> dict[str, object]:
@@ -2287,20 +2668,35 @@ def _spend_history_view(result: dict[str, object], view: str) -> dict[str, objec
     by_day: dict[str, float] = {}
     sums: dict[object, float] = {}
     names: dict[object, object] = {}
-    for raw_row in as_list(result.get("data")):
+    entries = result.get("data")
+    unavailable = {
+        "total": None,
+        "by_day": None,
+        "by_campaign": None,
+        "missing_reason": "WB omitted the list of movements or a required amount, date or campaign ID",
+    }
+    if not isinstance(entries, list):
+        return unavailable
+    for raw_row in entries:
         row = as_map(raw_row)
         value = row.get("updSum")
-        amount = float(value) if isinstance(value, int | float) else 0.0
+        if (
+            type(value) not in (int, float)
+            or not isinstance(row.get("updTime"), str)
+            or not isinstance(row.get("advertId"), int)
+        ):
+            return unavailable
+        amount = float(cast(int | float, value))
         day = str(row.get("updTime", ""))[:10]
         by_day[day] = by_day.get(day, 0.0) + amount
         advert_id = row.get("advertId")
         sums[advert_id] = sums.get(advert_id, 0.0) + amount
         names[advert_id] = row.get("campName")
     return {
-        "total": round(sum(sums.values())),
-        "by_day": [{"date": d, "sum": round(v)} for d, v in sorted(by_day.items())],
+        "total": round(sum(sums.values()), 2),
+        "by_day": [{"date": d, "sum": round(v, 2)} for d, v in sorted(by_day.items())],
         "by_campaign": [
-            {"advertId": a, "campName": names[a], "sum": round(v)}
+            {"advertId": a, "campName": names[a], "sum": round(v, 2)}
             for a, v in sorted(sums.items(), key=lambda kv: -kv[1])
         ],
     }
@@ -2408,7 +2804,7 @@ _PLACEMENT_FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def _verify_applied_bids(
-    wb_gateway: WildberriesGateway, payload: Mapping[str, object]
+    wb_gateway: Gateway, payload: Mapping[str, object]
 ) -> dict[str, object] | None:
     """Read the campaign back and report bids WB did not actually store."""
 
@@ -2456,7 +2852,9 @@ def _verify_applied_bids(
                     {
                         "nm_id": nm_id,
                         "placement": field,
+                        "expected_rub": expected / 100,
                         "expected_kopecks": expected,
+                        "actual_rub": actual / 100 if type(actual) is int else None,
                         "actual_kopecks": actual,
                     }
                 )
@@ -2468,6 +2866,85 @@ def _verify_applied_bids(
             "hint": "WB confirmed the write but kept the old bid; repeat the plan.",
         }
     return {"checked": True, "applied": True}
+
+
+def _bid_rubles(result: dict[str, object]) -> dict[str, object]:
+    """Keep WB evidence alongside explicit public RUB fields."""
+
+    def convert(value: object) -> object:
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if not isinstance(value, Mapping):
+            return value
+        row = {str(key): convert(item) for key, item in value.items()}
+        if "bid_kopecks" in row:
+            amount = row["bid_kopecks"]
+            row["bid_rub"] = amount / 100 if type(amount) is int else None
+        if "bids_kopecks" in row:
+            row["bids_rub"] = {
+                key: amount / 100 if type(amount) is int else None
+                for key, amount in as_map(row["bids_kopecks"]).items()
+            }
+        if (
+            row.get("type") in ("search", "recommendation", "combined")
+            and "value" in row
+        ):
+            amount = row["value"]
+            row["min_rub"] = amount / 100 if type(amount) is int else None
+        if "norm_query" in row and "bid" in row and "bid_rub" not in row:
+            row["bid_rub"] = float(row["bid"]) if type(row["bid"]) is int else None
+        return row
+
+    return cast(dict[str, object], convert(result))
+
+
+def _verify_applied_cluster_bids(
+    wb_gateway: Gateway, payload: Mapping[str, object]
+) -> dict[str, object]:
+    requested = [as_map(row) for row in as_list(payload.get("bids"))]
+    pairs = {(row["campaign_id"], row["nm_id"]) for row in requested}
+    try:
+        current = wb_gateway.read(
+            "cluster_bids",
+            {
+                "items": [
+                    {"campaign_id": campaign_id, "nm_id": nm_id}
+                    for campaign_id, nm_id in sorted(pairs)
+                ]
+            },
+        )
+    except WBError:
+        return {"checked": False, "applied": False, "reason": "cluster_bid_read_failed"}
+    stored = {
+        (row.get("advert_id"), row.get("nm_id"), row.get("norm_query")): row
+        for row in map(as_map, as_list(current.get("bids")))
+    }
+    mismatched = []
+    for row in requested:
+        actual = as_map(
+            stored.get((row["campaign_id"], row["nm_id"], row["norm_query"]))
+        )
+        kopecks = actual.get("bid_kopecks")
+        if type(kopecks) is not int:
+            kopecks = (
+                cast(int, actual["bid"]) * 100
+                if type(actual.get("bid")) is int
+                else None
+            )
+        expected = cast(int, row["bid_kopecks"])
+        if kopecks != expected:
+            mismatched.append(
+                {
+                    "campaign_id": row["campaign_id"],
+                    "nm_id": row["nm_id"],
+                    "norm_query": row["norm_query"],
+                    "expected_rub": expected / 100,
+                    "expected_kopecks": expected,
+                    "actual_rub": kopecks / 100 if kopecks is not None else None,
+                    "actual_kopecks": kopecks,
+                }
+            )
+    return {"checked": True, "applied": not mismatched, "mismatched": mismatched}
 
 
 def create_server(
@@ -2484,6 +2961,8 @@ def create_server(
     )
     plans = change_store if change_store is not None else ChangeStore()
     mcp = SafeFastMCP("wb_mcp")
+    executor = WriteExecutor(wb_gateway, WriteLedger())
+    pending: dict[str, ChangePlan] = {}
 
     def read_tool(operation: str, payload: Mapping[str, object]) -> dict[str, object]:
         try:
@@ -2493,6 +2972,10 @@ def create_server(
 
     def plan_tool(operation: str, payload: Mapping[str, object]) -> dict[str, object]:
         canonical_payload = dict(payload)
+        if runtime_token and runtime_token in json.dumps(
+            canonical_payload, default=str
+        ):
+            return _validation_error()
         validator = getattr(wb_gateway, "validate_write", None)
         try:
             if callable(validator):
@@ -2501,8 +2984,33 @@ def create_server(
                     shape = {k: v for k, v in canonical_payload.items() if k != "mode"}
                     validator("set_minus_phrases", shape)
                 else:
-                    validator(operation, canonical_payload)
-            return _plan_result(plans.create(operation, canonical_payload))
+                    validator(
+                        operation,
+                        {
+                            k: v
+                            for k, v in canonical_payload.items()
+                            if k != "idempotency_key"
+                        },
+                    )
+            if _DRY_RUN.get():
+                return {
+                    "ok": True,
+                    "status": "dry_run",
+                    "operation": operation,
+                    "payload": canonical_payload,
+                    "summary": _plan_summary(operation, canonical_payload),
+                }
+            result = _plan_result(plans.create(operation, canonical_payload))
+            if operation == "update_placements":
+                result["payload"] = canonical_payload
+            if operation == "deposit_campaign_budget":
+                result["idempotency_key"] = canonical_payload["idempotency_key"]
+            if operation in {"start_campaign", "pause_campaign"}:
+                result["wait_status"] = {
+                    "expected": 9 if operation == "start_campaign" else 11,
+                    "timeout_sec": 60,
+                }
+            return result
         except WBError as error:
             return _gateway_error(error)
 
@@ -2934,7 +3442,9 @@ def create_server(
         result = read_tool("list_campaigns", arguments)
         if result.get("ok") is False or view != "summary":
             return result
-        return {"adverts": [_campaign_summary(a) for a in as_list(result.get("adverts"))]}
+        return {
+            "adverts": [_campaign_summary(a) for a in as_list(result.get("adverts"))]
+        }
 
     @mcp.tool(
         name="wb_get_campaign_counts",
@@ -2973,8 +3483,8 @@ def create_server(
         name="wb_get_campaign_stats",
         description=(
             "Возвращает дневную статистику до 50 кампаний WB за указанный период. "
-            "Параметр payload.view управляет объёмом ответа: daily (по умолчанию) "
-            "отдаёт дни без разбивки по платформам, summary — только итоги "
+            "detail=compact (по умолчанию) отдаёт только итоги; detail=full — сырой ответ. "
+            "Legacy payload.view=daily отдаёт дни без разбивки по платформам, summary — итоги "
             "кампаний, full — полный ответ WB. Разбивка days[].apps[] занимает "
             "более 90% объёма и почти никогда не нужна."
         ),
@@ -2986,7 +3496,8 @@ def create_server(
         if parsed is None:
             return _validation_error()
         arguments = _as_payload(parsed)
-        view = str(arguments.pop("view", "daily"))
+        arguments.pop("include_today", None)
+        view = str(arguments.pop("view", "summary"))
         result = read_tool("campaign_stats", arguments)
         if result.get("ok") is False:
             return result
@@ -3022,7 +3533,7 @@ def create_server(
         parsed = _parse_payload(payload, CampaignBidsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return read_tool("campaign_bids", _as_payload(parsed))
+        return _bid_rubles(read_tool("campaign_bids", _as_payload(parsed)))
 
     @mcp.tool(
         name="wb_get_minimum_campaign_bids",
@@ -3037,7 +3548,7 @@ def create_server(
         parsed = _parse_payload(payload, MinimumCampaignBidsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return read_tool("minimum_campaign_bids", _as_payload(parsed))
+        return _bid_rubles(read_tool("minimum_campaign_bids", _as_payload(parsed)))
 
     @mcp.tool(
         name="wb_get_campaign_budget",
@@ -3055,7 +3566,7 @@ def create_server(
         name="wb_get_search_cluster_stats",
         description=(
             "Возвращает дневную статистику поисковых кластеров WB за период "
-            "для до 100 пар campaign_id/nm_id. Только чтение, CPM/CPC. "
+            "для до 60 пар campaign_id/nm_id. Только чтение, CPM/CPC. "
             "Используйте для оценки показов, расхода и конверсий конкретных фраз."
         ),
         annotations=READ_ANNOTATIONS,
@@ -3067,10 +3578,22 @@ def create_server(
             return _validation_error()
         arguments = _as_payload(parsed)
         view = str(arguments.pop("view", "summary"))
+        aggregate = arguments.pop("aggregate", "cluster")
+        sort = str(arguments.pop("sort", "spend"))
+        top = cast(int, arguments.pop("top", 15))
+        min_spend = float(cast(float | int, arguments.pop("min_spend", 0)))
+        since_order_only = bool(arguments.pop("since_order_only", False))
         result = read_tool("search_cluster_stats", arguments)
         if result.get("ok") is False:
             return result
-        return _cluster_stats_view(result, view)
+        return _cluster_stats_view(
+            result,
+            "daily" if aggregate == "none" else view,
+            sort=sort,
+            top=top,
+            min_spend=min_spend,
+            since_order_only=since_order_only,
+        )
 
     @mcp.tool(
         name="wb_get_search_clusters",
@@ -3101,7 +3624,10 @@ def create_server(
         parsed = _parse_payload(payload, ClusterPairsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return read_tool("minus_phrases", _as_payload(parsed))
+        requested = _as_payload(parsed)
+        return minus_pairs(
+            read_tool("minus_phrases", requested), rows(requested.get("items"))
+        )
 
     @mcp.tool(
         name="wb_get_cluster_bids",
@@ -3116,7 +3642,7 @@ def create_server(
         parsed = _parse_payload(payload, ClusterPairsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return read_tool("cluster_bids", _as_payload(parsed))
+        return _bid_rubles(read_tool("cluster_bids", _as_payload(parsed)))
 
     @mcp.tool(
         name="wb_get_adv_balance",
@@ -3373,11 +3899,142 @@ def create_server(
             f"{campaign.action}_campaign", {"campaign_id": raw["campaign_id"]}
         )
 
+    def plan_bid_updates(raw: dict[str, object], *, cluster: bool) -> dict[str, object]:
+        requested = [as_map(row) for row in as_list(raw.get("bids"))]
+        groups: dict[int, list[Mapping[str, Any]]] = {}
+        for row in requested:
+            campaign_id = cast(
+                int, row["campaign_id"] if cluster else raw["campaign_id"]
+            )
+            groups.setdefault(campaign_id, []).append(row)
+        bid_rows: list[dict[str, object]] = []
+        for campaign_id, campaign_rows in groups.items():
+            try:
+                current = wb_gateway.read("get_campaign", {"campaign_id": campaign_id})
+                adverts = [as_map(a) for a in as_list(current.get("adverts"))]
+                advert = next((a for a in adverts if a.get("id") == campaign_id), {})
+                settings = as_map(advert.get("settings"))
+                placements = as_map(settings.get("placements"))
+                payment_type = settings.get("payment_type")
+                if payment_type not in ("cpm", "cpc"):
+                    return {
+                        "ok": False,
+                        "error": {"kind": "campaign_state_unavailable"},
+                    }
+                if cluster and (
+                    payment_type != "cpm" or advert.get("bid_type") != "manual"
+                ):
+                    return {"ok": False, "error": {"kind": "cluster_bids_unsupported"}}
+                zones = {
+                    "search" if cluster else str(row["placement"])
+                    for row in campaign_rows
+                }
+                disabled = [
+                    zone
+                    for zone in zones
+                    if any(
+                        placements.get(field) is not True
+                        for field in _PLACEMENT_FIELDS[zone]
+                    )
+                ]
+                if disabled:
+                    return {
+                        "ok": False,
+                        "error": {"kind": "zone_disabled"},
+                        "campaign_id": campaign_id,
+                        "zones": sorted(disabled),
+                    }
+                nm_ids = sorted({int(row["nm_id"]) for row in campaign_rows})
+                minimums: dict[str, Any] = {"bids": []}
+                for offset in range(0, len(nm_ids), 50):
+                    response = wb_gateway.read(
+                        "minimum_campaign_bids",
+                        {
+                            "campaign_id": campaign_id,
+                            "nm_ids": nm_ids[offset : offset + 50],
+                            "payment_type": payment_type,
+                            "placement_types": sorted(
+                                "recommendation" if z == "recommendations" else z
+                                for z in zones
+                            ),
+                        },
+                    )
+                    minimums["bids"].extend(as_list(response.get("bids")))
+            except WBError as error:
+                return _gateway_error(error)
+            minimum_by_pair = {
+                (item.get("nm_id"), bid.get("type")): bid
+                for item in map(as_map, as_list(minimums.get("bids")))
+                for bid in map(as_map, as_list(item.get("bids")))
+            }
+            invalid: list[dict[str, object]] = []
+            unavailable = False
+            for row in campaign_rows:
+                zone = "search" if cluster else str(row["placement"])
+                minimum = as_map(
+                    minimum_by_pair.get(
+                        (
+                            row["nm_id"],
+                            "recommendation" if zone == "recommendations" else zone,
+                        )
+                    )
+                )
+                value: Any = minimum.get("value")
+                valid = (
+                    type(value) is int
+                    and value >= 0
+                    and minimum.get("currency") == "RUB"
+                )
+                kopecks = int(Decimal(str(row["bid_rub"])) * 100)
+                if not valid or kopecks < value:
+                    unavailable = unavailable or not valid
+                    invalid.append(
+                        {
+                            "campaign_id": campaign_id,
+                            "nm_id": row["nm_id"],
+                            "zone": zone,
+                            "min_rub": value / 100 if valid else None,
+                            "requested_rub": row["bid_rub"],
+                        }
+                    )
+                bid_rows.append(
+                    {
+                        "campaign_id": campaign_id,
+                        "nm_id": row["nm_id"],
+                        "zone": zone,
+                        "bid_rub": float(row["bid_rub"]),
+                        "bid_kopecks": kopecks,
+                    }
+                )
+            if invalid:
+                return {
+                    "ok": False,
+                    "error": {
+                        "kind": "minimum_bid_unavailable"
+                        if unavailable
+                        else "below_minimum_bid"
+                    },
+                    "rows": invalid,
+                }
+        canonical = dict(raw)
+        canonical["bids"] = [
+            {
+                **{k: v for k, v in row.items() if k != "bid_rub"},
+                "bid_kopecks": int(Decimal(str(row["bid_rub"])) * 100),
+            }
+            for row in requested
+        ]
+        result = plan_tool(
+            "update_cluster_bids" if cluster else "update_bids", canonical
+        )
+        result["bid_rows"] = bid_rows
+        return result
+
     @mcp.tool(
         name="wb_plan_update_bids",
         description=(
-            "Создаёт подтверждаемый план изменения ставок кампании WB. bid_kopecks — "
-            "ставка в копейках, placement определяет зону показа."
+            "Создаёт план ставок с локальной проверкой зон и минимумов. bid_rub — "
+            "ставка в рублях, placement определяет зону показа."
         ),
         annotations=PLAN_ANNOTATIONS,
         structured_output=True,
@@ -3386,16 +4043,19 @@ def create_server(
         parsed = _parse_payload(payload, UpdateBidsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return plan_tool("update_bids", _as_payload(parsed))
+        return plan_bid_updates(_as_payload(parsed), cluster=False)
 
     def _current_minus_phrases(campaign_id: object, nm_id: object) -> list[str]:
         pair = {"campaign_id": campaign_id, "nm_id": nm_id}
-        current = wb_gateway.read("minus_phrases", {"items": [pair]})
-        for item in as_list(current.get("items")):
-            item = as_map(item)
-            if item.get("advert_id") == campaign_id:
-                return [str(q) for q in as_list(item.get("norm_queries"))]
-        return []
+        current = minus_pairs(executor.read("minus_phrases", {"items": [pair]}), [pair])
+        for item in rows(current.get("pairs")):
+            return _normalize_phrases(item.get("phrases"))
+        raise WBError(
+            operation="minus_phrases",
+            kind="missing_pair",
+            message="WB omitted the requested campaign/product pair; refusing to overwrite unknown phrases.",
+            retryable=False,
+        )
 
     @mcp.tool(
         name="wb_plan_update_minus_phrases",
@@ -3417,6 +4077,7 @@ def create_server(
             return _validation_error()
         arguments = _as_payload(parsed)
         mode = str(arguments.pop("mode", "add"))
+        arguments.pop("confirm_replace", None)
         if mode == "replace":
             return plan_tool("set_minus_phrases", arguments)
         requested = _normalize_phrases(arguments["phrases"])
@@ -3433,6 +4094,10 @@ def create_server(
             "merge_minus_phrases", {**arguments, "phrases": requested, "mode": mode}
         )
         if result.get("ok") is not False:
+            result["diff"] = {
+                "added": [q for q in requested if q not in existing],
+                "already_present": [q for q in requested if q in existing],
+            }
             result["preview"] = {
                 "current_count": len(existing),
                 "result_count": len(merged),
@@ -3490,10 +4155,57 @@ def create_server(
         structured_output=True,
     )
     def wb_plan_update_placements(payload: object = None) -> dict[str, object]:
+        if isinstance(payload, Mapping) and payload.get("campaigns") == []:
+            return {"ok": False, "error": {"kind": "plan_empty"}}
         parsed = _parse_payload(payload, UpdatePlacementsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return plan_tool("update_placements", _as_payload(parsed))
+        arguments = _as_payload(parsed)
+        campaigns = rows(arguments.get("campaigns"))
+        if not campaigns:
+            return {"ok": False, "error": {"kind": "plan_empty"}}
+        if any(not c["search"] and not c["recommendations"] for c in campaigns):
+            return {"ok": False, "error": {"kind": "both_zones_disabled"}}
+        try:
+            current = wb_gateway.read("list_campaigns", {"statuses": [9]})
+        except WBError as error:
+            return _gateway_error(error)
+        indexed = {
+            c.get("id"): as_map(as_map(c.get("settings")).get("placements"))
+            for c in rows(current)
+        }
+        targets = []
+        for c in campaigns:
+            before = indexed.get(c["campaign_id"])
+            if before is None or any(
+                type(before.get(z)) is not bool for z in ("search", "recommendations")
+            ):
+                return {
+                    "ok": False,
+                    "error": {
+                        "kind": "state_unavailable",
+                        "campaign_id": c["campaign_id"],
+                    },
+                }
+            targets.append(
+                {
+                    "campaign_id": c["campaign_id"],
+                    **{
+                        z: {"before": before[z], "after": c[z]}
+                        for z in ("search", "recommendations")
+                    },
+                }
+            )
+        if all(
+            all(t[z]["before"] == t[z]["after"] for z in ("search", "recommendations"))
+            for t in targets
+        ):
+            return {"ok": True, "status": "no_change", "summary": {"targets": targets}}
+        result = plan_tool("update_placements", arguments)
+        summary = result.get("summary")
+        if isinstance(summary, dict):
+            summary["targets"] = targets
+        return result
 
     @mcp.tool(
         name="wb_plan_update_cluster_bids",
@@ -3511,7 +4223,7 @@ def create_server(
         parsed = _parse_payload(payload, UpdateClusterBidsPayload, optional=False)
         if parsed is None:
             return _validation_error()
-        return plan_tool("update_cluster_bids", _as_payload(parsed))
+        return plan_bid_updates(_as_payload(parsed), cluster=True)
 
     @mcp.tool(
         name="wb_plan_reset_cluster_bids",
@@ -3629,26 +4341,53 @@ def create_server(
 
         campaign_id, nm_id = payload["campaign_id"], payload["nm_id"]
         requested = [str(q) for q in as_list(payload.get("phrases"))]
-        mode = str(payload.get("mode"))
+        mode = str(payload.get("mode", "replace"))
         try:
             existing = _current_minus_phrases(campaign_id, nm_id)
-            merged = _merge_phrases(existing, requested, mode)
+            merged = (
+                requested
+                if mode == "replace"
+                else _merge_phrases(existing, requested, mode)
+            )
             if len(merged) > MINUS_PHRASES_LIMIT:
                 return _validation_error()
-            if merged != existing:
-                wb_gateway.write(
+        except WBError as error:
+            return _gateway_error(error)
+        write_error = None
+        if merged != existing:
+            try:
+                executor.write(
                     "set_minus_phrases",
                     {"campaign_id": campaign_id, "nm_id": nm_id, "phrases": merged},
                 )
+            except WBError as error:
+                write_error = error.as_dict()
+        try:
             stored = set(_current_minus_phrases(campaign_id, nm_id))
         except WBError as error:
-            return _gateway_error(error)
+            return {
+                "ok": True,
+                "status": "applied_unverified",
+                "verified": False,
+                "readback_error": error.as_dict(),
+                "write_error": write_error,
+            }
         missing = [q for q in merged if q not in stored]
-        leftover = [q for q in requested if q in stored] if mode == "remove" else []
+        leftover = [q for q in stored if q not in merged]
         return {
             "ok": not missing and not leftover,
-            "status": "applied",
+            "status": "applied_verified"
+            if not missing and not leftover
+            else "applied_unverified",
+            "verified": not missing and not leftover,
+            "readback": {
+                "campaign_id": campaign_id,
+                "nm_id": nm_id,
+                "phrases": sorted(stored),
+            },
             "operation": "merge_minus_phrases",
+            "write_error": write_error,
+            "before": {"phrases": existing},
             "result": {
                 "mode": mode,
                 "before_count": len(existing),
@@ -3661,29 +4400,77 @@ def create_server(
         }
 
     def _apply_one(confirmation_id: str) -> dict[str, object]:
+        saved = executor.ledger.lookup(confirmation_id)
+        if saved is not None and confirmation_id not in pending:
+            operation, payload, previous = saved
+            if previous.get("status") == "pending" and operation in {
+                "start_campaign",
+                "pause_campaign",
+                "stop_campaign",
+            }:
+                result = executor.wait_status(operation, payload, confirmation_id)
+                executor.ledger.record(confirmation_id, operation, payload, result)
+                return result
+            return {**previous, "replayed_result": True}
+        if remaining_seconds() <= 2:
+            return {
+                "ok": False,
+                "status": "not_attempted",
+                "verified": False,
+                "confirmation_id": confirmation_id,
+            }
+        if confirmation_id in pending:
+            plan = pending[confirmation_id]
+            result = executor.wait_status(plan.operation, plan.payload, confirmation_id)
+            if result.get("verified"):
+                pending.pop(confirmation_id, None)
+            executor.ledger.record(
+                confirmation_id, plan.operation, plan.payload, result
+            )
+            return result
         try:
             plan = plans.consume(confirmation_id)
         except ConfirmationError as error:
             return _confirmation_error(error)
-        if plan.operation == "merge_minus_phrases":
-            return _apply_merge_minus(plan.payload)
-        try:
-            result = wb_gateway.write(plan.operation, plan.payload)
-        except WBError as error:
-            return _gateway_error(error)
-        response: dict[str, object] = {
-            "ok": True,
-            "status": "applied",
-            "operation": plan.operation,
-            "result": result,
-        }
-        if plan.operation == "update_bids":
-            # WB occasionally answers 200 without storing the new bid, so the
-            # campaign is read back and the mismatch is reported to the caller.
-            verification = _verify_applied_bids(wb_gateway, plan.payload)
-            if verification is not None:
-                response["verification"] = verification
-        return response
+        if plan.operation in {"merge_minus_phrases", "set_minus_phrases"}:
+            executor.ledger.record(
+                confirmation_id,
+                plan.operation,
+                plan.payload,
+                {
+                    "ok": True,
+                    "status": "pending",
+                    "verified": False,
+                    "pending_id": confirmation_id,
+                },
+            )
+            result = _apply_merge_minus(plan.payload)
+            executor.ledger.record(
+                confirmation_id, plan.operation, plan.payload, result
+            )
+            return result
+        result = executor.apply(plan.operation, plan.payload, confirmation_id)
+        if result.get("status") == "not_attempted":
+            plans.restore_unattempted(plan)
+            return result
+        if result.get("status") == "pending" and plan.operation in {
+            "start_campaign",
+            "pause_campaign",
+            "stop_campaign",
+        }:
+            pending[confirmation_id] = plan
+        if plan.operation in {"update_bids", "update_cluster_bids"}:
+            verify = (
+                _verify_applied_bids
+                if plan.operation == "update_bids"
+                else _verify_applied_cluster_bids
+            )
+            verification = verify(cast(Any, executor), plan.payload)
+            result["verification"] = verification
+            if verification and verification.get("applied") is True:
+                result.update(status="applied_verified", verified=True)
+        executor.ledger.record(confirmation_id, plan.operation, plan.payload, result)
+        return result
 
     @mcp.tool(
         name="wb_apply_change",
@@ -3700,7 +4487,7 @@ def create_server(
         )
         if parsed is None:
             return _validation_error()
-        return _apply_one(cast(ApplyChangeInput, parsed).confirmation_id)
+        return redact(_apply_one(cast(ApplyChangeInput, parsed).confirmation_id))
 
     @mcp.tool(
         name="wb_apply_changes",
@@ -3724,14 +4511,22 @@ def create_server(
         ):
             if index:
                 # ponytail: fixed 1.1 s gap fits WB's 1 rps write limits; no queue.
-                time.sleep(1.1)
-            outcome = _apply_one(confirmation_id)
+                time.sleep(min(1.1, remaining_seconds()))
+            wait_token = STATUS_WAIT_LIMIT.set(5)
+            try:
+                outcome = redact(_apply_one(confirmation_id))
+            finally:
+                STATUS_WAIT_LIMIT.reset(wait_token)
             results.append({"confirmation_id": confirmation_id, **outcome})
-        applied = sum(1 for r in results if r.get("ok") is True)
+        applied = sum(1 for r in results if r.get("verified") is True)
+        pending_count = sum(1 for r in results if r.get("status") == "pending")
+        unverified = sum(1 for r in results if r.get("status") == "applied_unverified")
         return {
             "ok": applied == len(results),
             "applied": applied,
-            "failed": len(results) - applied,
+            "pending": pending_count,
+            "unverified": unverified,
+            "failed": len(results) - applied - pending_count - unverified,
             "results": results,
         }
 
@@ -3804,7 +4599,9 @@ def create_server(
     mcp.register_payload_input(
         "wb_get_minus_phrases", ClusterPairsPayload, required=True
     )
-    mcp.register_payload_input("wb_get_cluster_bids", ClusterPairsPayload, required=True)
+    mcp.register_payload_input(
+        "wb_get_cluster_bids", ClusterPairsPayload, required=True
+    )
     mcp.register_payload_input("wb_get_adv_balance", EmptyPayload, required=False)
     mcp.register_payload_input(
         "wb_get_budget_deposits", DateRangePayload, required=True
@@ -3876,6 +4673,32 @@ def create_server(
     mcp.register_root_input("wb_apply_change", ApplyChangeInput)
     mcp.register_root_input("wb_apply_changes", ApplyChangesInput)
 
+    from .transport import register_request_log
+
+    register_request_log(mcp)
+
+    from .analytics import register_analytics
+
+    @mcp.tool(
+        name="wb_changes_journal",
+        description="История действий, выполненных через этот MCP, с результатом проверки WB.",
+        annotations=READ_ANNOTATIONS,
+        structured_output=True,
+    )
+    def wb_changes_journal(payload: object = None) -> dict[str, object]:
+        parsed = _parse_payload(payload, JournalDateRangePayload, optional=True)
+        if not isinstance(parsed, JournalDateRangePayload):
+            return _validation_error()
+        return {
+            "changes": executor.ledger.journal(
+                parsed.date_from.isoformat(), parsed.date_to.isoformat()
+            )
+        }
+
+    mcp.register_payload_input(
+        "wb_changes_journal", JournalDateRangePayload, required=False
+    )
+    register_analytics(mcp, read_tool)
     return mcp
 
 

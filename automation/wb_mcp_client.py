@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Self
 
 DEFAULT_COMMAND = "/opt/wb-hermes-mcp/run-wb-mcp"
 PROTOCOL_VERSION = "2025-11-25"
@@ -62,7 +62,7 @@ class WBMCPClient:
     def is_running(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
-    def __enter__(self) -> WBMCPClient:
+    def __enter__(self) -> Self:
         return self.start()
 
     def __exit__(
@@ -73,7 +73,7 @@ class WBMCPClient:
     ) -> None:
         self.close()
 
-    def start(self) -> WBMCPClient:
+    def start(self) -> Self:
         if self.is_running:
             return self
         command = self._command
@@ -84,12 +84,15 @@ class WBMCPClient:
         if self._timeout <= 0:
             raise MCPClientError("WB MCP timeout is invalid.")
 
+        environment = os.environ.copy()
+        environment.setdefault("WB_MCP_TOOLSET", "full")
         try:
             process = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=environment,
             )
         except OSError as error:
             raise MCPClientError("WB MCP process could not be started.") from error
@@ -182,7 +185,7 @@ class WBMCPClient:
         if process.stdout is not None:
             process.stdout.close()
 
-    def restart(self) -> WBMCPClient:
+    def restart(self) -> Self:
         """Replace a failed child process before retrying a read-only call."""
 
         self.close()

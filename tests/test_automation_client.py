@@ -7,7 +7,6 @@ import pytest
 
 from automation.wb_mcp_client import MCPClientError, MCPToolError, WBMCPClient
 
-
 FAKE_SERVER = r"""
 import json
 import sys
@@ -119,15 +118,17 @@ def test_client_initializes_once_and_returns_structured_content(
 
 
 def test_client_never_echoes_remote_error_or_arguments(fake_server: Path) -> None:
-    with WBMCPClient(
-        command=[sys.executable, str(fake_server), "error"],
-        timeout=1,
-    ) as client:
-        with pytest.raises(MCPClientError) as caught:
-            client.call_tool(
-                "wb_list_campaigns",
-                {"payload": {"secret": "SECRET_ARGUMENT"}},
-            )
+    with (
+        WBMCPClient(
+            command=[sys.executable, str(fake_server), "error"],
+            timeout=1,
+        ) as client,
+        pytest.raises(MCPClientError) as caught,
+    ):
+        client.call_tool(
+            "wb_list_campaigns",
+            {"payload": {"secret": "SECRET_ARGUMENT"}},
+        )
 
     rendered = str(caught.value)
     assert "SECRET_MARKER" not in rendered
@@ -135,12 +136,14 @@ def test_client_never_echoes_remote_error_or_arguments(fake_server: Path) -> Non
 
 
 def test_client_raises_typed_safe_business_error(fake_server: Path) -> None:
-    with WBMCPClient(
-        command=[sys.executable, str(fake_server), "business_error"],
-        timeout=1,
-    ) as client:
-        with pytest.raises(MCPToolError) as caught:
-            client.call_tool("wb_get_campaign_stats")
+    with (
+        WBMCPClient(
+            command=[sys.executable, str(fake_server), "business_error"],
+            timeout=1,
+        ) as client,
+        pytest.raises(MCPToolError) as caught,
+    ):
+        client.call_tool("wb_get_campaign_stats")
 
     assert caught.value.kind == "rate_limited"
     assert caught.value.retryable is True
@@ -160,12 +163,14 @@ def test_client_rejects_malformed_stdout_without_echoing_it(fake_server: Path) -
 def test_client_reports_child_exit_without_raw_process_output(
     fake_server: Path,
 ) -> None:
-    with WBMCPClient(
-        command=[sys.executable, str(fake_server), "exit"],
-        timeout=1,
-    ) as client:
-        with pytest.raises(MCPClientError) as caught:
-            client.call_tool("wb_get_balance")
+    with (
+        WBMCPClient(
+            command=[sys.executable, str(fake_server), "exit"],
+            timeout=1,
+        ) as client,
+        pytest.raises(MCPClientError) as caught,
+    ):
+        client.call_tool("wb_get_balance")
 
     assert "7" not in str(caught.value)
 
@@ -176,9 +181,8 @@ def test_client_times_out_and_closes_the_child(fake_server: Path) -> None:
         timeout=0.05,
     )
 
-    with pytest.raises(MCPClientError) as caught:
-        with client:
-            client.call_tool("wb_get_balance")
+    with pytest.raises(MCPClientError) as caught, client:
+        client.call_tool("wb_get_balance")
 
     assert "timed out" in str(caught.value).lower()
     assert client.is_running is False
@@ -202,3 +206,23 @@ def test_client_requires_a_nonempty_command(monkeypatch: pytest.MonkeyPatch) -> 
 
     with pytest.raises(MCPClientError):
         WBMCPClient().start()
+
+
+def test_owned_subprocess_defaults_full_without_overriding_user_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "profile_server.py"
+    script.write_text(
+        FAKE_SERVER.replace("import json\n", "import json\nimport os\n").replace(
+            '"tool": request["params"]["name"],', '"tool": os.getenv("WB_MCP_TOOLSET"),'
+        )
+    )
+    for requested, expected in ((None, "full"), ("cards", "cards")):
+        if requested is None:
+            monkeypatch.delenv("WB_MCP_TOOLSET", raising=False)
+        else:
+            monkeypatch.setenv("WB_MCP_TOOLSET", requested)
+        with WBMCPClient(
+            command=[sys.executable, str(script), "ok"], timeout=1
+        ) as client:
+            assert client.call_tool("wb_list_cards")["tool"] == expected

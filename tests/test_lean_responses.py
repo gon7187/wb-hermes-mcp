@@ -80,7 +80,7 @@ async def test_cluster_stats_summary_totals_each_cluster_and_text_is_compact() -
     text = result.content[0].text  # type: ignore[union-attr]
     assert "\n" not in text
     clusters = json.loads(text)["items"][0]["clusters"]
-    assert [c["normQuery"] for c in clusters] == ["a", "b"]
+    assert [c["norm_query"] for c in clusters] == ["a", "b"]
     assert clusters[0]["clicks"] == 20
     assert clusters[0]["spend"] == 101.0
 
@@ -135,7 +135,8 @@ async def test_apply_changes_reports_each_plan(monkeypatch: pytest.MonkeyPatch) 
     body = json.loads(result.content[0].text)  # type: ignore[union-attr]
     assert body["applied"] == 1
     assert body["failed"] == 1
-    assert body["results"][0]["status"] == "applied"
+    assert body["results"][0]["status"] == "applied_verified"
+    assert body["results"][0]["verified"] is True
 
 
 @pytest.mark.anyio
@@ -185,3 +186,10 @@ async def test_add_rereads_phrases_at_apply_time_and_verifies() -> None:
     assert g.stored == ["old", "added in cabinet", "диван"]
     assert body["ok"] is True
     assert body["verification"] == {"missing": [], "not_removed": []}
+
+
+def test_missing_spend_is_not_a_zero_cost_day() -> None:
+    from wb_mcp.server import _spend_history_view
+
+    result = _spend_history_view({"data": [{"advertId": 1}]}, "summary")
+    assert result["total"] is None and result["missing_reason"]

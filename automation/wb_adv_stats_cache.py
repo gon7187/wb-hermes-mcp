@@ -21,6 +21,7 @@ try:
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
         rows,
     )
     from .wb_mcp_client import WBMCPClient
@@ -33,6 +34,7 @@ except ImportError:  # pragma: no cover - direct deployment entrypoint
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
         rows,
     )
     from wb_mcp_client import WBMCPClient  # type: ignore[no-redef]
@@ -89,7 +91,7 @@ def refresh_cache(
 ) -> CacheResult:
     if window < 1:
         raise ValueError("days must be at least one")
-    target_today = today or date.today()
+    target_today = today or reporting_today()
     campaign_ids, statuses, names = _campaign_inventory(client)
     if not campaign_ids:
         raise RuntimeError("no campaigns returned by WB")
@@ -196,7 +198,7 @@ def main() -> int:
                 f"{result.begin}..{result.end}"
             )
         return 0
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - CLI must report failure and return nonzero.
         print(f"wb_adv_stats_cache FAILED: {error}", file=sys.stderr)
         return 1
 

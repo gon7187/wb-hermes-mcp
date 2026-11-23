@@ -18,6 +18,7 @@ try:
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
     )
     from .wb_mcp_client import WBMCPClient
 except ImportError:  # pragma: no cover - direct deployment entrypoint
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover - direct deployment entrypoint
         campaign_rows,
         data_rows,
         mapping,
+        reporting_today,
     )
     from wb_mcp_client import WBMCPClient  # type: ignore[no-redef]
 
@@ -39,7 +41,7 @@ def build_summary(
     target_date: date | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
-    selected_date = target_date or date.today()
+    selected_date = target_date or reporting_today()
     live = call_with_retry(
         client,
         "wb_list_campaigns",
@@ -65,6 +67,7 @@ def build_summary(
                 "campaign_ids": batch,
                 "date_from": selected_date.isoformat(),
                 "date_to": selected_date.isoformat(),
+                "include_today": True,
             },
             sleep=sleep,
         )

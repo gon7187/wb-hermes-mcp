@@ -21,7 +21,7 @@ python3 /root/.hermes/scripts/wb_camp_health.py
 
 Скрипт всегда read-only и не принимает write-флаги. После выбора кампаний
 создай `wb_plan_deposit_campaign_budget` на 3000 рублей в живой MCP-сессии
-Hermes, покажи summary, получи явное подтверждение и там же вызови
+Hermes с уникальным `idempotency_key` на согласованное пополнение, сохрани ключ при повторе. Покажи summary, получи явное подтверждение и там же вызови
 `wb_apply_change`. Confirmation ID нельзя сохранять для другого процесса:
 он process-local и живёт не более 15 минут. Затем сделай read-back бюджета.
 Кампанию не запускай автоматически.
