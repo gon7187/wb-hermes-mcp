@@ -49,6 +49,13 @@ async def test_stdio_entrypoint_performs_mcp_handshake_and_advertises_tools() ->
         "wb_list_campaigns",
         "wb_get_campaign_stats",
         "wb_get_search_cluster_stats",
+        "wb_portfolio_overview",
+        "wb_campaign_diagnose",
+        "wb_get_campaigns_budgets",
+        "wb_spend_forecast",
+        "wb_get_card",
+        "wb_get_stocks_by_nm",
+        "wb_get_warehouses",
     } <= names
     # FastMCP may log normal protocol activity to stderr; stdout still completed
     # a valid MCP handshake above.  Neither errors nor the runtime credential may leak.

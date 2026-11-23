@@ -2493,6 +2493,53 @@ _PUBLIC_OPERATION_HELP.update(
 )
 
 
+_PUBLIC_OPERATION_HELP.update(
+    {
+        "wb_portfolio_overview": _public_help(
+            "Сводка кампаний: расход, заказы, выручка, ДРР, ставки и бюджеты; закрытые даты.",
+            [],
+            {"payload": {"campaign_ids": [123456]}},
+        ),
+        "wb_campaign_diagnose": _public_help(
+            "Диагноз кампании с числовыми причинами и явными порогами, без записи.",
+            ["campaign_id"],
+            {"payload": {"campaign_id": 123456, "days": 7}},
+        ),
+        "wb_get_campaigns_budgets": _public_help(
+            "Свежие бюджеты до 50 кампаний без кэша.",
+            ["ids"],
+            {"payload": {"ids": [123456]}},
+        ),
+        "wb_spend_forecast": _public_help(
+            "Линейный прогноз расхода по закрытым дням и срок исчерпания бюджетов.",
+            [],
+            {"payload": {"days": 7}},
+        ),
+        "wb_get_card": _public_help(
+            "Карточка по nm_id с размерами chrtID и ценами; отсутствующие поля null.",
+            ["nm_id"],
+            {"payload": {"nm_id": 987654321}},
+        ),
+        "wb_get_stocks_by_nm": _public_help(
+            "FBS-остатки по nm_ids с разрешением размеров; warehouse необязателен.",
+            ["nm_ids"],
+            {"payload": {"nm_ids": [987654321]}},
+        ),
+        "wb_get_warehouses": _public_help(
+            "Склады продавца с id, названием, office и типом доставки.", [], {}
+        ),
+        "wb_changes_journal": _public_help(
+            "Локальный журнал действий с before/after и подтверждением WB, включая сегодня.",
+            [],
+            {"payload": {"date_from": "2026-11-23", "date_to": "2026-11-23"}},
+        ),
+        "wb_request_log": _public_help(
+            "Локальный JSONL-журнал HTTP-запросов за date, включая сегодня, без токена.",
+            ["date"],
+            {"date": "2026-11-23"},
+        ),
+    }
+)
 # Statistics dates are optional and default to seven closed Moscow reporting days.
 for _help_name, _required_keys in {
     "wb_get_campaign_stats": ["campaign_ids"],
@@ -4626,6 +4673,28 @@ def create_server(
     mcp.register_root_input("wb_apply_change", ApplyChangeInput)
     mcp.register_root_input("wb_apply_changes", ApplyChangesInput)
 
+    from .analytics import register_analytics
+
+    @mcp.tool(
+        name="wb_changes_journal",
+        description="История действий, выполненных через этот MCP, с результатом проверки WB.",
+        annotations=READ_ANNOTATIONS,
+        structured_output=True,
+    )
+    def wb_changes_journal(payload: object = None) -> dict[str, object]:
+        parsed = _parse_payload(payload, JournalDateRangePayload, optional=True)
+        if not isinstance(parsed, JournalDateRangePayload):
+            return _validation_error()
+        return {
+            "changes": executor.ledger.journal(
+                parsed.date_from.isoformat(), parsed.date_to.isoformat()
+            )
+        }
+
+    mcp.register_payload_input(
+        "wb_changes_journal", JournalDateRangePayload, required=False
+    )
+    register_analytics(mcp, read_tool)
     return mcp
 
 
