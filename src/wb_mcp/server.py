@@ -4673,6 +4673,10 @@ def create_server(
     mcp.register_root_input("wb_apply_change", ApplyChangeInput)
     mcp.register_root_input("wb_apply_changes", ApplyChangesInput)
 
+    from .transport import register_request_log
+
+    register_request_log(mcp)
+
     from .analytics import register_analytics
 
     @mcp.tool(

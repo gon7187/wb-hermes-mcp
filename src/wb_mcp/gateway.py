@@ -1702,6 +1702,8 @@ class WildberriesGateway:
                 self._token_type = "basic"
         except (IndexError, ValueError, UnicodeDecodeError):
             pass
+        for client in self._clients.values():
+            instrument_client(client)
 
     def read(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
         return self._invoke(operation, payload, mutation=False)
@@ -2040,8 +2042,11 @@ class WildberriesGateway:
         attempt = 0
         while True:
             try:
-                response = method(**arguments)
-                return _read_raw_json_response(response) if raw_json else response
+                with request_policy(
+                    operation_name, method, timeout=timeout, token_type=self._token_type
+                ):
+                    response = method(**arguments)
+                    return _read_raw_json_response(response) if raw_json else response
             except Exception as error:
                 wrapped = self._sdk_error(operation_name, error)
                 if wrapped.kind == "token_scope":

@@ -33,9 +33,8 @@ when WB does not return it.
 | update minus phrases | `wb_plan_update_minus_phrases` |
 | deposit campaign budget | `wb_plan_deposit_campaign_budget` |
 
-Plans do not call WB. They are single-use when explicitly applied. Migrated
+Plans can read current WB state and minimum bids. Only apply can write. Migrated
 cron scripts never apply plans automatically.
 
 Budget deposits use base currency units (rubles for this account), have a
-minimum of 1000, and default to source type `1` (balance). Bid fields named
-`bid_kopecks` use minor currency units: 100 means one ruble.
+minimum of 1000, and default to source type `1` (balance). Pass an `idempotency_key` for the authorized deposit and preserve it across retries. Bid plans accept `bid_rub` in rubles.
