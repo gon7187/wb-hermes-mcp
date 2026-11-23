@@ -31,6 +31,7 @@ from pydantic import (
 from .audit import as_list, as_map
 from .audit import audit as run_audit
 from .changes import ChangePlan, ChangeStore, ConfirmationError, ConfirmationExpired
+from .describe import schema_help
 from .gateway import WBError, WildberriesGateway
 from .shaping import aggregate_clusters, closed_date, closed_through, shape_result
 from .writes import (
@@ -1627,7 +1628,12 @@ class SafeFastMCP(FastMCP):
                 raw.setdefault("closed_through", closed_through())
                 if name in self._read_tools:
                     raw = shape_result(
-                        name, raw, read_options.detail, read_options.max_bytes
+                        name,
+                        raw,
+                        "full"
+                        if name == "wb_describe_operation"
+                        else read_options.detail,
+                        read_options.max_bytes,
                     )
                 return _compact_result((result[0], raw))
             return _compact_result(result)
@@ -2565,11 +2571,36 @@ _PUBLIC_OPERATION_HELP["wb_get_search_cluster_stats"]["description"] = (
 )
 
 
-def _operation_help(tool_name: str) -> dict[str, object] | None:
-    details = _PUBLIC_OPERATION_HELP.get(tool_name)
-    if details is None:
+def _operation_help(
+    mcp: SafeFastMCP, tool_name: str, plan_ttl_sec: float
+) -> dict[str, object] | None:
+    tool = mcp._tool_manager.get_tool(tool_name)
+    if tool is None:
         return None
-    return {"ok": True, "tool": tool_name, **details}
+    spec = mcp._input_specs.get(tool_name)
+    model = spec.model if spec else tool.fn_metadata.arg_model
+    schema = mcp._public_schema(tool_name, spec.schema if spec else tool.parameters)
+    details = _PUBLIC_OPERATION_HELP.get(tool_name, {})
+    generated = schema_help(
+        schema,
+        model,
+        cast(dict[str, Any], details.get("example", details.get("example_call", {}))),
+        wrapped=spec.payload_wrapped if spec else False,
+    )
+    plan = tool_name.startswith("wb_plan_")
+    return {
+        "ok": True,
+        "tool": tool_name,
+        **details,
+        **generated,
+        "profile": mcp._profile,
+        "dry_run_supported": "dry_run" in schema.get("properties", {}),
+        "returns_readback": plan
+        or tool_name in {"wb_apply_change", "wb_apply_changes"},
+        "idempotent": bool(tool.annotations and tool.annotations.idempotentHint)
+        or "idempotency_key" in generated["required_payload_keys"],
+        "plan_ttl_sec": plan_ttl_sec if plan else None,
+    }
 
 
 _STOCK_SUMMARY_METRICS: tuple[str, ...] = (
@@ -4333,7 +4364,9 @@ def create_server(
         )
         if parsed is None:
             return _validation_error()
-        details = _operation_help(cast(DescribeOperationInput, parsed).tool_name)
+        details = _operation_help(
+            mcp, cast(DescribeOperationInput, parsed).tool_name, plans.ttl_sec
+        )
         if details is not None:
             return details
         return {

@@ -62,6 +62,10 @@ class ChangeStore:
         self._expired: set[str] = set()
         self._lock = Lock()
 
+    @property
+    def ttl_sec(self) -> float:
+        return self._ttl.total_seconds()
+
     def create(self, operation: str, payload: dict[str, object]) -> ChangePlan:
         created_at = self._clock()
         plan = ChangePlan(
