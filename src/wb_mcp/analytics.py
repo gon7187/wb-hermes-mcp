@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from time import monotonic
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from .shaping import aggregate_clusters, closed_date
+from .shaping import closed_date
 
 Reader = Callable[[str, dict[str, Any]], dict[str, Any]]
 
@@ -49,9 +50,23 @@ class IDsPayload(Input):
 class DiagnosePayload(Input):
     campaign_id: StrictInt = Field(gt=0)
     days: StrictInt = Field(default=7, ge=1, le=31)
+    date_from: date | None = None
+    date_to: date = Field(default_factory=closed_date)
+
+    @model_validator(mode="after")
+    def window(self):
+        self.date_from = self.date_from or self.date_to - timedelta(days=self.days - 1)
+        if self.date_from > self.date_to or self.date_to > closed_date():
+            raise ValueError(
+                "Diagnosis requires an ordered closed date window ending no later than yesterday"
+            )
+        if (self.date_to - self.date_from).days >= 31:
+            raise ValueError("Diagnosis window must not exceed 31 days")
+        return self
 
 
 class ForecastPayload(Input):
+    scope: Literal["active_with_budget", "all"] = "active_with_budget"
     days: StrictInt = Field(default=7, ge=1, le=31)
     campaign_ids: list[StrictInt] | None = Field(
         default=None, min_length=1, max_length=50
@@ -511,191 +526,50 @@ def stocks_by_nm(
 
 
 def forecast(read: Reader, payload: ForecastPayload) -> dict[str, Any]:
-    result = portfolio(read, PortfolioPayload(campaign_ids=payload.campaign_ids))
-    if result.get("ok") is False:
-        return result
-    rows = []
-    for row in result.get("campaigns", []):
-        daily = ratio(row["spend"], 7)
-        projected = (
-            round(row["spend"] / 7 * payload.days, 2)
-            if row["spend"] is not None
-            else None
-        )
-        if row["status"] == 11:
-            projected = 0.0
-        elif row["status"] != 9:
-            projected = None
-        rows.append(
-            {
-                "campaign_id": row["campaign_id"],
-                "daily_spend": daily,
-                "forecast_spend": projected,
-                "budget_left": row["budget_left"],
-                "days_to_zero": row["days_left"] if row["status"] == 9 else None,
-                "status": row["status"],
-            }
-        )
-    return {
-        **stamp(),
-        "days": payload.days,
-        "basis": result.get("period"),
-        "campaigns": rows,
-        "totals": {
-            k: total(rows, k) for k in ("daily_spend", "forecast_spend", "budget_left")
-        },
-        "assumption": "Daily spend = last 7 closed calendar days / 7; running campaigns continue at that rate, paused spend 0; no deposits/status changes; not a guarantee",
-        "null_reason": "WB input missing or zero spend makes depletion undefined",
-        "source": result.get("source"),
-        "error": result.get("error"),
-    }
+    from .forecast import forecast as build_forecast
+
+    return build_forecast(read, payload)
 
 
 def diagnose(read: Reader, payload: DiagnosePayload) -> dict[str, Any]:
-    end = closed_date()
-    adverts = []
+    from .diagnosis import diagnose as run_diagnosis
 
-    def observe(operation, arguments):
-        response = read(operation, arguments)
-        if operation == "list_campaigns":
-            adverts.extend(response.get("adverts", []))
-        return response
+    return run_diagnosis(read, payload)
 
-    overview = portfolio(
-        observe,
-        PortfolioPayload(
-            date_from=end - timedelta(days=payload.days - 1),
-            date_to=end,
-            campaign_ids=[payload.campaign_id],
-        ),
-    )
-    rows = overview.get("campaigns", [])
-    if not rows:
-        return {
-            **stamp(),
-            "campaign_id": payload.campaign_id,
-            "verdict": "no_data",
-            "reasons": ["WB did not return this campaign"],
-            "error": overview.get("error"),
-        }
-    row = rows[0]
-    # shortcut: zone revenue cannot be measured by fullstats; report campaign economics without inventing per-zone attribution.
-    spend, orders, drr = row["spend"], row["orders"], row["drr"]
-    verdict = "no_data"
-    if spend is not None and orders is not None and (spend > 0 or orders > 0):
-        verdict = "keep" if row["revenue"] is not None else "no_data"
-        if (orders == 0 and spend >= 3000) or (
-            drr is not None and drr > 25 and spend >= 5000
-        ):
-            verdict = "pause"
-    pairs = [
-        {"campaign_id": payload.campaign_id, "nm_id": n["nm_id"]}
-        for advert in adverts
-        if advert.get("id") == payload.campaign_id
-        for n in advert.get("nm_settings", [])
-        if isinstance(n.get("nm_id"), int)
-    ]
-    clusters, missing_pairs = [], []
-    for start in range(0, len(pairs), 60):
-        chunk = pairs[start : start + 60]
-        response = read(
-            "search_cluster_stats",
-            {
-                "date_from": end - timedelta(days=payload.days - 1),
-                "date_to": end,
-                "items": chunk,
-            },
+
+def bounded_reader(
+    read: Reader,
+    read_once: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> Reader:
+    """Share one 50-second observation budget across a composite's SDK calls."""
+    deadline = monotonic() + 50
+
+    def observe(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return {
+                "ok": False,
+                "error": {
+                    "kind": "observation_deadline",
+                    "operation": operation,
+                    "message": "Composite observation budget exhausted; narrow campaign_ids and retry",
+                    "retryable": False,
+                },
+            }
+        return (
+            read_once(operation, payload, remaining)
+            if read_once is not None
+            else read(operation, payload)
         )
-        seen = set()
-        for item in response.get("items", response.get("stats", [])):
-            campaign_id = item.get("advertId", item.get("advert_id"))
-            nm_id = item.get("nmId", item.get("nm_id"))
-            if {"campaign_id": campaign_id, "nm_id": nm_id} not in chunk:
-                continue
-            seen.add(nm_id)
-            clusters.extend({"nm_id": nm_id, **c} for c in aggregate_clusters(item))
-        missing_pairs.extend(p for p in chunk if p["nm_id"] not in seen)
-    clusters.sort(key=lambda c: -(c.get("spend") or 0))
-    candidates = [
-        c
-        for c in clusters
-        if c.get("orders") == 0
-        and c.get("baskets") == 0
-        and c.get("avg_pos") is not None
-        and c["avg_pos"] > 50
-        and c.get("views") is not None
-        and c["views"] >= 30
-    ]
-    search_spend, search_orders = total(clusters, "spend"), total(clusters, "orders")
-    placements = row.get("placements") or {}
-    if verdict == "keep":
-        if (
-            clusters
-            and not missing_pairs
-            and search_spend is not None
-            and search_spend >= 500
-            and search_orders == 0
-            and orders
-            and orders > 0
-            and placements.get("search")
-            and placements.get("recommendations")
-        ):
-            verdict = "cut_search"
-        elif candidates:
-            verdict = "minus_clusters"
-        elif (
-            row["multiplier"] is not None
-            and row["multiplier"] < 1
-            and row["ctr"] is not None
-            and row["ctr"] >= 1
-        ):
-            verdict = "raise_bid"
-    avg_check = ratio(row["revenue"], orders)
-    reasons = [
-        {"metric": k, "value": row[k]}
-        for k in (
-            "spend",
-            "orders",
-            "drr",
-            "cpo",
-            "ctr",
-            "placements",
-            "multiplier",
-            "budget_left",
-            "days_left",
-        )
-    ]
-    reasons.extend(
-        [
-            {"metric": "average_check", "value": avg_check},
-            {
-                "metric": "search_spend",
-                "value": search_spend if clusters and not missing_pairs else None,
-            },
-            {
-                "metric": "search_orders",
-                "value": search_orders if clusters and not missing_pairs else None,
-            },
-        ]
-    )
-    return {
-        **stamp(),
-        "campaign_id": payload.campaign_id,
-        "period": overview["period"],
-        "verdict": verdict,
-        "reasons": reasons,
-        "top_clusters": clusters[:3],
-        "minus_candidates": candidates,
-        "missing_pairs": missing_pairs,
-        "missing": overview.get("missing", []),
-        "cluster_reason": "No cluster data returned" if not clusters else None,
-        "rules": "pause: 0 orders with spend >=3000 RUB, or DRR >25% with spend >=5000 RUB; cut_search: search spend >=500 with 0 search orders and positive campaign orders, both zones on; minus: 0 orders/baskets, avg_pos >50, views >=30; raise_bid: multiplier <1 and CTR >=1%; missing economics -> no_data",
-        "null_reason": overview["null_reason"],
-        "source": overview["source"],
-    }
+
+    return observe
 
 
-def register_analytics(mcp: Any, read: Reader) -> None:
+def register_analytics(
+    mcp: Any,
+    read: Reader,
+    read_once: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> None:
     definitions = [
         (
             "wb_portfolio_overview",
@@ -723,7 +597,7 @@ def register_analytics(mcp: Any, read: Reader) -> None:
             ForecastPayload,
             forecast,
             False,
-            "Linear spending forecast using 7 closed days; includes depletion assumptions.",
+            "Depletion forecast: default active_with_budget ranks all eligible and returns the lowest 9; totals cover all eligible, scope=all capped at9, explicit IDs override.",
         ),
         (
             "wb_get_card",
@@ -751,9 +625,14 @@ def register_analytics(mcp: Any, read: Reader) -> None:
 
     for name, model, handler, required, description in definitions:
         # Keep closure bindings out of the MCP function schema.
-        def bind(model, handler):
+        def bind(model, handler, name):
             def tool(payload: object = None) -> dict[str, Any]:
-                return handler(read, model.model_validate(payload or {}))
+                reader = (
+                    bounded_reader(read, read_once)
+                    if name in {"wb_spend_forecast", "wb_campaign_diagnose"}
+                    else read
+                )
+                return handler(reader, model.model_validate(payload or {}))
 
             return tool
 
@@ -762,5 +641,5 @@ def register_analytics(mcp: Any, read: Reader) -> None:
             description=description,
             annotations=READ_ANNOTATIONS,
             structured_output=True,
-        )(bind(model, handler))
+        )(bind(model, handler, name))
         mcp.register_payload_input(name, model, required=required)

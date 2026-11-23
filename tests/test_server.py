@@ -163,7 +163,17 @@ async def test_plan_does_not_call_the_sdk_until_applied_once() -> None:
     async with create_connected_server_and_client_session(
         wb_server, raise_exceptions=True
     ) as client:
-        plan = await client.call_tool("wb_plan_set_prices", {"payload": {"items": []}})
+        empty = await client.call_tool("wb_plan_set_prices", {"payload": {"items": []}})
+        assert (
+            empty.structuredContent and empty.structuredContent["status"] == "no_change"
+        )
+        assert (
+            "payload" not in empty.structuredContent
+            and "confirmation_id" not in empty.structuredContent
+        )
+        plan = await client.call_tool(
+            "wb_plan_set_prices", {"payload": {"items": [{"nmID": 123, "price": 999}]}}
+        )
 
         assert gateway.calls == []
         assert plan.structuredContent is not None
@@ -171,8 +181,7 @@ async def test_plan_does_not_call_the_sdk_until_applied_once() -> None:
         assert isinstance(confirmation_id, str)
         assert plan.structuredContent["summary"] == {
             "operation": "set_prices",
-            "targets": [],
-            "payload": {"items_count": 0},
+            "payload": {"items_count": 1, "items": [{"nmID": 123, "price": 999}]},
         }
 
         applied = await client.call_tool(
@@ -180,7 +189,7 @@ async def test_plan_does_not_call_the_sdk_until_applied_once() -> None:
         )
 
     assert [c for c in gateway.calls if c[0] == "write"] == [
-        ("write", "set_prices", {"items": []})
+        ("write", "set_prices", {"items": [{"nmID": 123, "price": 999}]})
     ]
     assert applied.structuredContent is not None
     assert applied.structuredContent["status"] == "applied_unverified"
@@ -212,6 +221,7 @@ async def test_read_tool_routes_its_validated_payload_to_a_named_gateway_operati
     assert result.structuredContent == {
         "operation": "list_orders",
         "payload": {"limit": 10, "next": 0, "date_from": 1_700_000_000},
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "truncated": False,
     }
@@ -233,6 +243,7 @@ async def test_order_statuses_are_read_only_and_use_the_named_read_operation() -
     assert result.structuredContent == {
         "operation": "get_order_statuses",
         "payload": {"order_ids": [12345678]},
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "truncated": False,
     }
@@ -260,6 +271,7 @@ async def test_invalid_tool_input_is_a_structured_error_without_echoing_values(
     assert result.isError is True
     assert result.structuredContent == {
         "ok": False,
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "error": {
             "kind": "validation_error",
@@ -278,7 +290,9 @@ async def test_failed_apply_consumes_confirmation_and_never_retries_write() -> N
     async with create_connected_server_and_client_session(
         wb_server, raise_exceptions=True
     ) as client:
-        plan = await client.call_tool("wb_plan_set_prices", {"payload": {"items": []}})
+        plan = await client.call_tool(
+            "wb_plan_set_prices", {"payload": {"items": [{"nmID": 123, "price": 999}]}}
+        )
         assert plan.structuredContent is not None
         confirmation_id = plan.structuredContent["confirmation_id"]
         assert isinstance(confirmation_id, str)
@@ -296,7 +310,7 @@ async def test_failed_apply_consumes_confirmation_and_never_retries_write() -> N
     assert replay.structuredContent is not None
     assert replay.structuredContent["replayed_result"] is True
     assert [c for c in gateway.calls if c[0] == "write"] == [
-        ("write", "set_prices", {"items": []})
+        ("write", "set_prices", {"items": [{"nmID": 123, "price": 999}]})
     ]
 
 
@@ -308,7 +322,9 @@ async def test_successful_apply_is_single_use_and_never_replays_the_write() -> N
     async with create_connected_server_and_client_session(
         wb_server, raise_exceptions=True
     ) as client:
-        plan = await client.call_tool("wb_plan_set_prices", {"payload": {"items": []}})
+        plan = await client.call_tool(
+            "wb_plan_set_prices", {"payload": {"items": [{"nmID": 123, "price": 999}]}}
+        )
         assert plan.structuredContent is not None
         confirmation_id = plan.structuredContent["confirmation_id"]
         assert isinstance(confirmation_id, str)
@@ -325,7 +341,7 @@ async def test_successful_apply_is_single_use_and_never_replays_the_write() -> N
     assert replay.structuredContent is not None
     assert replay.structuredContent["replayed_result"] is True
     assert [c for c in gateway.calls if c[0] == "write"] == [
-        ("write", "set_prices", {"items": []})
+        ("write", "set_prices", {"items": [{"nmID": 123, "price": 999}]})
     ]
 
 
@@ -343,7 +359,6 @@ async def test_plan_summary_redacts_secret_like_values() -> None:
     assert plan.structuredContent is not None
     assert plan.structuredContent["summary"] == {
         "operation": "create_supply",
-        "targets": [],
         "payload": {"name_length": 13},
     }
     assert "SECRET_MARKER" not in json.dumps(plan.model_dump(mode="json"))
@@ -370,7 +385,6 @@ async def test_plan_summary_keeps_business_dates_visible_for_review() -> None:
     assert plan.structuredContent is not None
     assert plan.structuredContent["summary"] == {
         "operation": "start_report",
-        "targets": [],
         "payload": {
             "nm_ids": [987654321],
             "date_from": "2026-07-01",

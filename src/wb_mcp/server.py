@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from importlib.metadata import version
 from typing import Any, Final, Literal, Protocol, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp import types as mcp_types
 from mcp.server.fastmcp import FastMCP
@@ -31,6 +32,7 @@ from pydantic import (
 from .audit import as_list, as_map
 from .audit import audit as run_audit
 from .changes import ChangePlan, ChangeStore, ConfirmationError, ConfirmationExpired
+from .describe import schema_help
 from .gateway import WBError, WildberriesGateway
 from .shaping import aggregate_clusters, closed_date, closed_through, shape_result
 from .writes import (
@@ -526,7 +528,7 @@ class PriceItem(PayloadModel):
 class SetPricesPayload(PayloadModel):
     items: list[PriceItem] = Field(
         max_length=1000,
-        description="До 1000 цен или скидок; пустой список допустим для dry confirmation flow.",
+        description="До 1000 цен или скидок; пустой список возвращает no_change без подтверждения.",
         examples=[[{"nmID": 123456789, "price": 999, "discount": 10}]],
     )
 
@@ -822,10 +824,21 @@ class DateRangePayload(PayloadModel):
 
 
 class JournalDateRangePayload(DateRangePayload):
+    campaign_id: StrictInt | None = None
+    operation: StrictStr | None = None
+    verified: StrictBool | None = None
+    limit: StrictInt = Field(default=100, ge=1, le=1000)
+    offset: StrictInt = Field(default=0, ge=0)
+    format: Literal["full", "rollback"] = "full"
+    timezone: StrictStr = "Europe/Moscow"
     date_to: date = Field(default_factory=lambda: closed_date() + timedelta(days=1))
 
     @model_validator(mode="after")
     def check_date_range(self) -> JournalDateRangePayload:
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise ValueError("Unknown journal timezone") from error
         if self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -1273,6 +1286,8 @@ APPLY_ANNOTATIONS = ToolAnnotations(
 )
 
 
+SERVER_VERSION = version("wb-hermes-mcp")
+
 _VALIDATION_MESSAGE = (
     "Некорректные параметры инструмента. Проверьте структуру и обязательные поля."
 )
@@ -1301,6 +1316,7 @@ def _execution_error() -> dict[str, object]:
 
 
 def _safe_call_result(error: dict[str, object]) -> mcp_types.CallToolResult:
+    error["server_version"] = SERVER_VERSION
     error.setdefault("closed_through", closed_through())
     return mcp_types.CallToolResult(
         content=[
@@ -1458,7 +1474,7 @@ class SafeFastMCP(FastMCP):
         if self._profile not in {"ads_read", "ads", "cards", "finance", "full"}:
             raise ValueError("Unknown WB_MCP_TOOLSET profile")
         super().__init__(name)
-        self._mcp_server.version = version("wb-hermes-mcp")
+        self._mcp_server.version = SERVER_VERSION
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         name = kwargs.get("name", "")
@@ -1617,17 +1633,26 @@ class SafeFastMCP(FastMCP):
             else None
         )
         try:
-            result = await super().call_tool(name, arguments)
+            from .transport import tool_context
+
+            with tool_context(name, read_options.detail):
+                result = await super().call_tool(name, arguments)
             if (
                 isinstance(result, tuple)
                 and len(result) == 2
                 and isinstance(result[1], dict)
             ):
                 raw = result[1]
+                raw["server_version"] = SERVER_VERSION
                 raw.setdefault("closed_through", closed_through())
                 if name in self._read_tools:
                     raw = shape_result(
-                        name, raw, read_options.detail, read_options.max_bytes
+                        name,
+                        raw,
+                        "full"
+                        if name == "wb_describe_operation"
+                        else read_options.detail,
+                        read_options.max_bytes,
                     )
                 return _compact_result((result[0], raw))
             return _compact_result(result)
@@ -1814,11 +1839,18 @@ def _plan_summary(operation: str, payload: Mapping[str, object]) -> dict[str, ob
         if key in payload
         if (target := _safe_summary_target(key, payload[key])) is not None
     ]
-    return {
-        "operation": operation,
-        "targets": targets,
-        "payload": _safe_plan_payload(payload),
-    }
+    summary: dict[str, object] = {"operation": operation}
+    if targets:
+        summary["targets"] = targets
+    # The placements schema contains only validated IDs and switches.
+    safe_payload = (
+        dict(payload)
+        if operation == "update_placements"
+        else _safe_plan_payload(payload)
+    )
+    if safe_payload:
+        summary["payload"] = safe_payload
+    return summary
 
 
 def _as_payload(model: BaseModel) -> dict[str, object]:
@@ -2534,7 +2566,7 @@ _PUBLIC_OPERATION_HELP.update(
             {"payload": {"date_from": "2026-11-23", "date_to": "2026-11-23"}},
         ),
         "wb_request_log": _public_help(
-            "Локальный JSONL-журнал HTTP-запросов за date, включая сегодня, без токена.",
+            "Сводка HTTP-запросов за день. Форматы jsonl и table поддерживают фильтры и страницы.",
             ["date"],
             {"date": "2026-11-23"},
         ),
@@ -2558,11 +2590,36 @@ _PUBLIC_OPERATION_HELP["wb_get_search_cluster_stats"]["description"] = (
 )
 
 
-def _operation_help(tool_name: str) -> dict[str, object] | None:
-    details = _PUBLIC_OPERATION_HELP.get(tool_name)
-    if details is None:
+def _operation_help(
+    mcp: SafeFastMCP, tool_name: str, plan_ttl_sec: float
+) -> dict[str, object] | None:
+    tool = mcp._tool_manager.get_tool(tool_name)
+    if tool is None:
         return None
-    return {"ok": True, "tool": tool_name, **details}
+    spec = mcp._input_specs.get(tool_name)
+    model = spec.model if spec else tool.fn_metadata.arg_model
+    schema = mcp._public_schema(tool_name, spec.schema if spec else tool.parameters)
+    details = _PUBLIC_OPERATION_HELP.get(tool_name, {})
+    generated = schema_help(
+        schema,
+        model,
+        cast(dict[str, Any], details.get("example", details.get("example_call", {}))),
+        wrapped=spec.payload_wrapped if spec else False,
+    )
+    plan = tool_name.startswith("wb_plan_")
+    return {
+        "ok": True,
+        "tool": tool_name,
+        **details,
+        **generated,
+        "profile": mcp._profile,
+        "dry_run_supported": "dry_run" in schema.get("properties", {}),
+        "returns_readback": plan
+        or tool_name in {"wb_apply_change", "wb_apply_changes"},
+        "idempotent": bool(tool.annotations and tool.annotations.idempotentHint)
+        or "idempotency_key" in generated["required_payload_keys"],
+        "plan_ttl_sec": plan_ttl_sec if plan else None,
+    }
 
 
 _STOCK_SUMMARY_METRICS: tuple[str, ...] = (
@@ -3322,6 +3379,8 @@ def create_server(
         parsed = _parse_payload(payload, SetPricesPayload, optional=False)
         if parsed is None:
             return _validation_error()
+        if not cast(SetPricesPayload, parsed).items:
+            return {"ok": True, "status": "no_change"}
         return plan_tool("set_prices", _as_payload(parsed))
 
     @mcp.tool(
@@ -4324,7 +4383,9 @@ def create_server(
         )
         if parsed is None:
             return _validation_error()
-        details = _operation_help(cast(DescribeOperationInput, parsed).tool_name)
+        details = _operation_help(
+            mcp, cast(DescribeOperationInput, parsed).tool_name, plans.ttl_sec
+        )
         if details is not None:
             return details
         return {
@@ -4371,6 +4432,10 @@ def create_server(
                 "verified": False,
                 "readback_error": error.as_dict(),
                 "write_error": write_error,
+                "before": {"phrases": existing},
+                "http_status": executor.last_http_status
+                if merged != existing
+                else None,
             }
         missing = [q for q in merged if q not in stored]
         leftover = [q for q in stored if q not in merged]
@@ -4386,6 +4451,9 @@ def create_server(
                 "phrases": sorted(stored),
             },
             "operation": "merge_minus_phrases",
+            "sent": merged != existing,
+            "http_status": executor.last_http_status if merged != existing else None,
+            "readback_ts": executor.last_readback_ts,
             "write_error": write_error,
             "before": {"phrases": existing},
             "result": {
@@ -4411,7 +4479,9 @@ def create_server(
                 result = executor.wait_status(operation, payload, confirmation_id)
                 executor.ledger.record(confirmation_id, operation, payload, result)
                 return result
-            return {**previous, "replayed_result": True}
+            replay = {**previous, "replayed_result": True}
+            executor.ledger.record(confirmation_id, operation, payload, replay)
+            return replay
         if remaining_seconds() <= 2:
             return {
                 "ok": False,
@@ -4689,16 +4759,34 @@ def create_server(
         parsed = _parse_payload(payload, JournalDateRangePayload, optional=True)
         if not isinstance(parsed, JournalDateRangePayload):
             return _validation_error()
-        return {
-            "changes": executor.ledger.journal(
-                parsed.date_from.isoformat(), parsed.date_to.isoformat()
-            )
-        }
+        return executor.ledger.query_journal(
+            parsed.date_from.isoformat(),
+            parsed.date_to.isoformat(),
+            campaign_id=parsed.campaign_id,
+            operation=parsed.operation,
+            verified=parsed.verified,
+            limit=parsed.limit,
+            offset=parsed.offset,
+            format=parsed.format,
+            timezone=parsed.timezone,
+        )
 
     mcp.register_payload_input(
         "wb_changes_journal", JournalDateRangePayload, required=False
     )
-    register_analytics(mcp, read_tool)
+
+    def composite_read_once(
+        operation: str, payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        once = getattr(wb_gateway, "read_once", None)
+        if not callable(once):
+            return read_tool(operation, payload)
+        try:
+            return cast(dict[str, Any], once(operation, payload, timeout))
+        except WBError as error:
+            return _gateway_error(error)
+
+    register_analytics(mcp, read_tool, read_once=composite_read_once)
     return mcp
 
 

@@ -122,7 +122,7 @@ def test_start_polling_is_honest_and_no_retry(tmp_path, monkeypatch):
     )
     assert result["observed_status"] == 9
     assert result["verified"] is True
-    assert result["waited_sec"] == 10
+    assert result["waited_sec"] == 5
     assert gateway.writes == 1
 
 
@@ -182,7 +182,9 @@ async def test_placements_plan_apply_readback_and_dry_run(tmp_path, monkeypatch)
         server, "wb_plan_update_placements", {"payload": {**payload, "dry_run": True}}
     )
     assert dry["status"] == "dry_run" and "confirmation_id" not in dry
+    assert dry["summary"]["payload"] == dry["payload"] == payload
     plan = await call(server, "wb_plan_update_placements", {"payload": payload})
+    assert plan["summary"]["payload"] == plan["payload"] == payload
     assert plan["summary"]["targets"][0]["search"] == {"before": True, "after": False}
     assert plan["expires_at"]
     result = await call(
@@ -192,6 +194,7 @@ async def test_placements_plan_apply_readback_and_dry_run(tmp_path, monkeypatch)
     assert result["readback"]["search"] is False
     repeated = await call(server, "wb_plan_update_placements", {"payload": payload})
     assert repeated["status"] == "no_change"
+    assert "payload" not in repeated and "payload" not in repeated["summary"]
     assert gateway.writes == 1
 
 
@@ -298,7 +301,11 @@ async def test_expired_plan_exposes_recreate_hint(tmp_path, monkeypatch):
     now = [datetime(2026, 11, 23, tzinfo=UTC)]
     store = ChangeStore(ttl=timedelta(seconds=1), clock=lambda: now[0])
     server = create_server(gateway=MoneyGateway(), change_store=store)
-    plan = await call(server, "wb_plan_set_prices", {"payload": {"items": []}})
+    plan = await call(
+        server,
+        "wb_plan_set_prices",
+        {"payload": {"items": [{"nmID": 123, "price": 999}]}},
+    )
     now[0] += timedelta(seconds=1)
     result = await call(
         server, "wb_apply_change", {"confirmation_id": plan["confirmation_id"]}

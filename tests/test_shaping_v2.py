@@ -223,7 +223,11 @@ def test_statistics_reject_today_but_request_log_and_journal_accept_it(
     monkeypatch.setenv("WB_MCP_REQUEST_LOG_DIR", str(tmp_path))
     mcp = create_server(gateway=ReadGateway())
     result = body(
-        asyncio.run(mcp.call_tool("wb_request_log", {"date": today.isoformat()}))
+        asyncio.run(
+            mcp.call_tool(
+                "wb_request_log", {"date": today.isoformat(), "format": "jsonl"}
+            )
+        )
     )
     assert result["date"] == today.isoformat()
     assert result["closed_through"] == closed_date().isoformat()
