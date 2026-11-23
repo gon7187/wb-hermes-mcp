@@ -1618,7 +1618,10 @@ class SafeFastMCP(FastMCP):
             else None
         )
         try:
-            result = await super().call_tool(name, arguments)
+            from .transport import tool_context
+
+            with tool_context(name, read_options.detail):
+                result = await super().call_tool(name, arguments)
             if (
                 isinstance(result, tuple)
                 and len(result) == 2

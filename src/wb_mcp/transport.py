@@ -61,6 +61,36 @@ _DEADLINE: ContextVar[float | None] = ContextVar(
     "wb_observation_deadline", default=None
 )
 _LOG_LOCK = Lock()
+_TOOL_CONTEXT: ContextVar[tuple[str | None, str]] = ContextVar(
+    "wb_tool_context", default=(None, "compact")
+)
+_HTTP_STATUS: ContextVar[list[int | None] | None] = ContextVar(
+    "wb_http_status", default=None
+)
+_RECORDS: ContextVar[list[dict[str, object]] | None] = ContextVar(
+    "wb_request_records", default=None
+)
+
+
+@contextmanager
+def tool_context(name: str, detail: str = "compact") -> Iterator[None]:
+    token = _TOOL_CONTEXT.set((name, detail))
+    try:
+        yield
+    finally:
+        _TOOL_CONTEXT.reset(token)
+
+
+@contextmanager
+def capture_http_status() -> Iterator[list[int | None]]:
+    statuses: list[int | None] = []
+    token = _HTTP_STATUS.set(statuses)
+    try:
+        yield statuses
+    finally:
+        _HTTP_STATUS.reset(token)
+
+
 _RATE_HEADERS = frozenset(
     {
         "retry-after",
@@ -117,11 +147,24 @@ def request_policy(
     deadline_token = _DEADLINE.set(
         monotonic() + max(0, timeout) if timeout is not None else None
     )
+    records: list[dict[str, object]] = []
+    record_token = _RECORDS.set(records)
     try:
         yield
+    except Exception as error:
+        from .gateway import WildberriesGateway
+
+        if records:
+            records[-1]["error_kind"] = WildberriesGateway._sdk_error(
+                operation, error
+            ).kind
+        raise
     finally:
         _POLICY.reset(token)
         _DEADLINE.reset(deadline_token)
+        _RECORDS.reset(record_token)
+        for record in records:
+            _write_record(record)
 
 
 def retry_after(headers: object) -> float:
@@ -188,12 +231,33 @@ def _record(
         "status": status if type(status) is int else None,
         "ms": round((monotonic() - started) * 1000, 3),
         "rate_headers": _rate_headers(headers),
+        "tool": _TOOL_CONTEXT.get()[0],
+        "error_kind": "rate_limited"
+        if status == 429
+        else (
+            "service_unavailable"
+            if type(status) is int and status >= 500
+            else "wb_rejected"
+            if type(status) is int and status >= 400
+            else None
+        ),
     }
+    captured = _HTTP_STATUS.get()
+    if captured is not None:
+        captured.append(status if type(status) is int else None)
+    pending = _RECORDS.get()
+    if pending is not None:
+        pending.append(record)
+    else:
+        _write_record(record)
+
+
+def _write_record(record: dict[str, object]) -> None:
     try:
         with _LOG_LOCK:
             directory = _log_directory()
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            path = directory / f"{now.date().isoformat()}.jsonl"
+            path = directory / f"{str(record['ts'])[:10]}.jsonl"
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(descriptor, "a", encoding="utf-8") as output:
                 output.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -259,17 +323,42 @@ def instrument_client(client: object) -> None:
 
 
 def register_request_log(mcp: FastMCP) -> None:
-    from .server import READ_ANNOTATIONS, PayloadModel, SafeFastMCP
-
-    class RequestLogInput(PayloadModel):
-        date: date
+    from .request_logs import RequestLogInput, request_log
+    from .server import READ_ANNOTATIONS, SafeFastMCP
 
     @mcp.tool(
         name="wb_request_log", annotations=READ_ANNOTATIONS, structured_output=True
     )
-    def wb_request_log(date: date) -> dict[str, object]:
-        """Read local JSONL HTTP evidence for a date (YYYY-MM-DD), without credentials."""
-        return {"date": date.isoformat(), "jsonl": read_request_log(date)}
+    def wb_request_log(
+        date: date,
+        format: str = "summary",
+        limit: int = 200,
+        offset: int = 0,
+        tail: bool = False,
+        tool: str | None = None,
+        path_regex: str | None = None,
+        status: int | None = None,
+        min_ms: float | None = None,
+    ) -> dict[str, object]:
+        """Daily request evidence: summary by default, or filtered/paginated jsonl/table.
+
+        Percentiles use nearest-rank over every matching record, independent of limit.
+        tail selects newest matches in chronological order; offset skips from that end.
+        path_regex uses Rust regex (128 chars); groups/alternation supported, no lookarounds/backreferences.
+        compact omits rate headers; full includes safe rate headers. file contains full evidence.
+        """
+        return request_log(
+            date,
+            format=format,
+            limit=limit,
+            offset=offset,
+            tail=tail,
+            tool=tool,
+            path_regex=path_regex,
+            status=status,
+            min_ms=min_ms,
+            detail=_TOOL_CONTEXT.get()[1],
+        )
 
     if isinstance(mcp, SafeFastMCP):
         mcp.register_root_input("wb_request_log", RequestLogInput)
