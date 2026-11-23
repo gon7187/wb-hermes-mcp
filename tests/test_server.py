@@ -221,6 +221,7 @@ async def test_read_tool_routes_its_validated_payload_to_a_named_gateway_operati
     assert result.structuredContent == {
         "operation": "list_orders",
         "payload": {"limit": 10, "next": 0, "date_from": 1_700_000_000},
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "truncated": False,
     }
@@ -242,6 +243,7 @@ async def test_order_statuses_are_read_only_and_use_the_named_read_operation() -
     assert result.structuredContent == {
         "operation": "get_order_statuses",
         "payload": {"order_ids": [12345678]},
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "truncated": False,
     }
@@ -269,6 +271,7 @@ async def test_invalid_tool_input_is_a_structured_error_without_echoing_values(
     assert result.isError is True
     assert result.structuredContent == {
         "ok": False,
+        "server_version": server.SERVER_VERSION,
         "closed_through": server.closed_through(),
         "error": {
             "kind": "validation_error",

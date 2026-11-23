@@ -123,6 +123,11 @@ def shape_result(
         candidates = [items for items in _lists(result) if items]
         if not candidates:
             return {
+                **(
+                    {"server_version": original["server_version"]}
+                    if "server_version" in original
+                    else {}
+                ),
                 "closed_through": original["closed_through"],
                 "truncated": True,
                 "dump_path": str(dump_path),

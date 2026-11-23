@@ -1286,6 +1286,8 @@ APPLY_ANNOTATIONS = ToolAnnotations(
 )
 
 
+SERVER_VERSION = version("wb-hermes-mcp")
+
 _VALIDATION_MESSAGE = (
     "Некорректные параметры инструмента. Проверьте структуру и обязательные поля."
 )
@@ -1314,6 +1316,7 @@ def _execution_error() -> dict[str, object]:
 
 
 def _safe_call_result(error: dict[str, object]) -> mcp_types.CallToolResult:
+    error["server_version"] = SERVER_VERSION
     error.setdefault("closed_through", closed_through())
     return mcp_types.CallToolResult(
         content=[
@@ -1471,7 +1474,7 @@ class SafeFastMCP(FastMCP):
         if self._profile not in {"ads_read", "ads", "cards", "finance", "full"}:
             raise ValueError("Unknown WB_MCP_TOOLSET profile")
         super().__init__(name)
-        self._mcp_server.version = version("wb-hermes-mcp")
+        self._mcp_server.version = SERVER_VERSION
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         name = kwargs.get("name", "")
@@ -1640,6 +1643,7 @@ class SafeFastMCP(FastMCP):
                 and isinstance(result[1], dict)
             ):
                 raw = result[1]
+                raw["server_version"] = SERVER_VERSION
                 raw.setdefault("closed_through", closed_through())
                 if name in self._read_tools:
                     raw = shape_result(
@@ -2562,7 +2566,7 @@ _PUBLIC_OPERATION_HELP.update(
             {"payload": {"date_from": "2026-11-23", "date_to": "2026-11-23"}},
         ),
         "wb_request_log": _public_help(
-            "Локальный JSONL-журнал HTTP-запросов за date, включая сегодня, без токена.",
+            "Сводка HTTP-запросов за день. Форматы jsonl и table поддерживают фильтры и страницы.",
             ["date"],
             {"date": "2026-11-23"},
         ),
