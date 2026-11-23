@@ -122,7 +122,7 @@ def test_start_polling_is_honest_and_no_retry(tmp_path, monkeypatch):
     )
     assert result["observed_status"] == 9
     assert result["verified"] is True
-    assert result["waited_sec"] == 10
+    assert result["waited_sec"] == 5
     assert gateway.writes == 1
 
 

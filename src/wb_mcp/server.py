@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from importlib.metadata import version
 from typing import Any, Final, Literal, Protocol, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp import types as mcp_types
 from mcp.server.fastmcp import FastMCP
@@ -823,10 +824,21 @@ class DateRangePayload(PayloadModel):
 
 
 class JournalDateRangePayload(DateRangePayload):
+    campaign_id: StrictInt | None = None
+    operation: StrictStr | None = None
+    verified: StrictBool | None = None
+    limit: StrictInt = Field(default=100, ge=1, le=1000)
+    offset: StrictInt = Field(default=0, ge=0)
+    format: Literal["full", "rollback"] = "full"
+    timezone: StrictStr = "Europe/Moscow"
     date_to: date = Field(default_factory=lambda: closed_date() + timedelta(days=1))
 
     @model_validator(mode="after")
     def check_date_range(self) -> JournalDateRangePayload:
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise ValueError("Unknown journal timezone") from error
         if self.date_from > self.date_to:
             raise ValueError("date_from must not be after date_to")
         return self
@@ -4416,6 +4428,10 @@ def create_server(
                 "verified": False,
                 "readback_error": error.as_dict(),
                 "write_error": write_error,
+                "before": {"phrases": existing},
+                "http_status": executor.last_http_status
+                if merged != existing
+                else None,
             }
         missing = [q for q in merged if q not in stored]
         leftover = [q for q in stored if q not in merged]
@@ -4431,6 +4447,9 @@ def create_server(
                 "phrases": sorted(stored),
             },
             "operation": "merge_minus_phrases",
+            "sent": merged != existing,
+            "http_status": executor.last_http_status if merged != existing else None,
+            "readback_ts": executor.last_readback_ts,
             "write_error": write_error,
             "before": {"phrases": existing},
             "result": {
@@ -4456,7 +4475,9 @@ def create_server(
                 result = executor.wait_status(operation, payload, confirmation_id)
                 executor.ledger.record(confirmation_id, operation, payload, result)
                 return result
-            return {**previous, "replayed_result": True}
+            replay = {**previous, "replayed_result": True}
+            executor.ledger.record(confirmation_id, operation, payload, replay)
+            return replay
         if remaining_seconds() <= 2:
             return {
                 "ok": False,
@@ -4734,11 +4755,17 @@ def create_server(
         parsed = _parse_payload(payload, JournalDateRangePayload, optional=True)
         if not isinstance(parsed, JournalDateRangePayload):
             return _validation_error()
-        return {
-            "changes": executor.ledger.journal(
-                parsed.date_from.isoformat(), parsed.date_to.isoformat()
-            )
-        }
+        return executor.ledger.query_journal(
+            parsed.date_from.isoformat(),
+            parsed.date_to.isoformat(),
+            campaign_id=parsed.campaign_id,
+            operation=parsed.operation,
+            verified=parsed.verified,
+            limit=parsed.limit,
+            offset=parsed.offset,
+            format=parsed.format,
+            timezone=parsed.timezone,
+        )
 
     mcp.register_payload_input(
         "wb_changes_journal", JournalDateRangePayload, required=False
