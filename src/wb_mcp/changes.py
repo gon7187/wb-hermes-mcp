@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Lock
 from uuid import uuid4
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,12 @@ class ChangeStore:
         with self._lock:
             self._plans[plan.confirmation_id] = plan
         return plan
+
+    def restore_unattempted(self, plan: ChangePlan) -> None:
+        """Restore only a plan known not to have sent a mutation."""
+        with self._lock:
+            self._used.discard(plan.confirmation_id)
+            self._plans[plan.confirmation_id] = plan
 
     def consume(self, confirmation_id: str) -> ChangePlan:
         with self._lock:

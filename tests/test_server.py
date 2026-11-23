@@ -12,13 +12,45 @@ class RecordingGateway:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, object]]] = []
+        self.statuses: dict[int, int] = {}
+        self.budget = 1000
+        self.phrases = ["old"]
 
     def read(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
         self.calls.append(("read", operation, payload))
+        if operation == "campaign_counts":
+            return {
+                "adverts": [
+                    {"status": status, "advert_list": [{"advertId": cid}]}
+                    for cid, status in self.statuses.items()
+                ]
+            }
+        if operation == "campaign_budget":
+            return {"total": self.budget}
+        if operation == "minus_phrases":
+            return {
+                "items": [{"advert_id": 1, "nm_id": 2, "norm_queries": self.phrases}]
+            }
         return {"operation": operation, "payload": payload}
 
     def write(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
         self.calls.append(("write", operation, payload))
+        if operation in {"pause_campaign", "start_campaign", "stop_campaign"}:
+            cid = payload["campaign_id"]
+            assert isinstance(cid, int)
+            self.statuses[cid] = {
+                "pause_campaign": 11,
+                "start_campaign": 9,
+                "stop_campaign": 7,
+            }[operation]
+        if operation == "deposit_campaign_budget":
+            amount = payload["amount"]
+            assert isinstance(amount, int)
+            self.budget += amount
+        if operation == "set_minus_phrases":
+            phrases = payload["phrases"]
+            assert isinstance(phrases, list)
+            self.phrases = phrases
         return {"operation": operation, "payload": payload}
 
 
@@ -147,9 +179,12 @@ async def test_plan_does_not_call_the_sdk_until_applied_once() -> None:
             "wb_apply_change", {"confirmation_id": confirmation_id}
         )
 
-    assert gateway.calls == [("write", "set_prices", {"items": []})]
+    assert [c for c in gateway.calls if c[0] == "write"] == [
+        ("write", "set_prices", {"items": []})
+    ]
     assert applied.structuredContent is not None
-    assert applied.structuredContent["status"] == "applied"
+    assert applied.structuredContent["status"] == "applied_unverified"
+    assert applied.structuredContent["verified"] is False
 
 
 @pytest.mark.anyio
@@ -177,6 +212,8 @@ async def test_read_tool_routes_its_validated_payload_to_a_named_gateway_operati
     assert result.structuredContent == {
         "operation": "list_orders",
         "payload": {"limit": 10, "next": 0, "date_from": 1_700_000_000},
+        "closed_through": server.closed_through(),
+        "truncated": False,
     }
 
 
@@ -196,6 +233,8 @@ async def test_order_statuses_are_read_only_and_use_the_named_read_operation() -
     assert result.structuredContent == {
         "operation": "get_order_statuses",
         "payload": {"order_ids": [12345678]},
+        "closed_through": server.closed_through(),
+        "truncated": False,
     }
 
 
@@ -221,6 +260,7 @@ async def test_invalid_tool_input_is_a_structured_error_without_echoing_values(
     assert result.isError is True
     assert result.structuredContent == {
         "ok": False,
+        "closed_through": server.closed_through(),
         "error": {
             "kind": "validation_error",
             "message": "Некорректные параметры инструмента. Проверьте структуру и обязательные поля.",
@@ -251,10 +291,13 @@ async def test_failed_apply_consumes_confirmation_and_never_retries_write() -> N
         )
 
     assert failed.structuredContent is not None
-    assert failed.structuredContent["ok"] is False
+    assert failed.structuredContent["verified"] is False
+    assert failed.structuredContent["status"] == "applied_unverified"
     assert replay.structuredContent is not None
-    assert replay.structuredContent["ok"] is False
-    assert gateway.calls == [("write", "set_prices", {"items": []})]
+    assert replay.structuredContent["replayed_result"] is True
+    assert [c for c in gateway.calls if c[0] == "write"] == [
+        ("write", "set_prices", {"items": []})
+    ]
 
 
 @pytest.mark.anyio
@@ -280,8 +323,10 @@ async def test_successful_apply_is_single_use_and_never_replays_the_write() -> N
     assert applied.structuredContent is not None
     assert applied.structuredContent["ok"] is True
     assert replay.structuredContent is not None
-    assert replay.structuredContent["ok"] is False
-    assert gateway.calls == [("write", "set_prices", {"items": []})]
+    assert replay.structuredContent["replayed_result"] is True
+    assert [c for c in gateway.calls if c[0] == "write"] == [
+        ("write", "set_prices", {"items": []})
+    ]
 
 
 @pytest.mark.anyio
@@ -562,26 +607,23 @@ async def test_remaining_read_tools_route_only_to_named_gateway_operations(
             "delete_campaign",
         ),
         (
-            "wb_plan_update_bids",
-            {
-                "campaign_id": 1,
-                "bids": [{"nm_id": 2, "bid_kopecks": 10_000, "placement": "search"}],
-            },
-            "update_bids",
-        ),
-        (
             "wb_plan_update_minus_phrases",
             {
                 "campaign_id": 1,
                 "nm_id": 2,
                 "phrases": ["нецелевой запрос"],
                 "mode": "replace",
+                "confirm_replace": True,
             },
             "set_minus_phrases",
         ),
         (
             "wb_plan_start_report",
-            {"nm_ids": [2], "date_from": "2026-07-01", "date_to": "2026-07-02"},
+            {
+                "nm_ids": [2],
+                "date_from": "2026-07-01",
+                "date_to": "2026-07-02",
+            },
             "start_report",
         ),
         (
@@ -601,7 +643,12 @@ async def test_remaining_read_tools_route_only_to_named_gateway_operations(
         ),
         (
             "wb_plan_deposit_campaign_budget",
-            {"campaign_id": 1, "amount": 3000, "source_type": 1},
+            {
+                "campaign_id": 1,
+                "amount": 3000,
+                "source_type": 1,
+                "idempotency_key": "legacy-deposit",
+            },
             "deposit_campaign_budget",
         ),
     ],
@@ -641,9 +688,29 @@ async def test_apply_reports_bids_wildberries_confirmed_but_did_not_store() -> N
     class StaleBidGateway(RecordingGateway):
         def read(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
             super().read(operation, payload)
+            if operation == "minimum_campaign_bids":
+                return {
+                    "bids": [
+                        {
+                            "nm_id": 2,
+                            "bids": [
+                                {"type": "search", "value": 10000, "currency": "RUB"}
+                            ],
+                        }
+                    ]
+                }
             return {
                 "adverts": [
-                    {"nm_settings": [{"nm_id": 2, "bids_kopecks": {"search": 42900}}]}
+                    {
+                        "id": 1,
+                        "settings": {
+                            "payment_type": "cpm",
+                            "placements": {"search": True, "recommendations": True},
+                        },
+                        "nm_settings": [
+                            {"nm_id": 2, "bids_kopecks": {"search": 42900}}
+                        ],
+                    }
                 ]
             }
 
@@ -651,18 +718,20 @@ async def test_apply_reports_bids_wildberries_confirmed_but_did_not_store() -> N
     wb_server = server.create_server(token="test-token", gateway=gateway)
     payload = {
         "campaign_id": 1,
-        "bids": [{"nm_id": 2, "bid_kopecks": 51500, "placement": "search"}],
+        "bids": [{"nm_id": 2, "bid_rub": 515, "placement": "search"}],
     }
 
     async with create_connected_server_and_client_session(
         wb_server, raise_exceptions=True
     ) as client:
         planned = await client.call_tool("wb_plan_update_bids", {"payload": payload})
+        assert planned.structuredContent is not None
         confirmation_id = planned.structuredContent["confirmation_id"]
         applied = await client.call_tool(
             "wb_apply_change", {"confirmation_id": confirmation_id}
         )
 
+    assert applied.structuredContent is not None
     verification = applied.structuredContent["verification"]
     assert verification["applied"] is False
     assert verification["mismatched"][0]["actual_kopecks"] == 42900
@@ -685,6 +754,7 @@ async def test_plan_update_minus_phrases_allows_an_empty_list_to_clear_them() ->
                     "nm_id": 2,
                     "phrases": [],
                     "mode": "replace",
+                    "confirm_replace": True,
                 }
             },
         )
@@ -700,7 +770,7 @@ async def test_plan_update_minus_phrases_allows_an_empty_list_to_clear_them() ->
         )
 
     assert applied.isError is False
-    assert gateway.calls == [
+    assert [c for c in gateway.calls if c[0] == "write"] == [
         (
             "write",
             "set_minus_phrases",
@@ -764,7 +834,7 @@ async def test_every_exposed_tool_has_public_glm_help() -> None:
 def test_campaign_stats_daily_view_drops_only_the_platform_breakdown() -> None:
     """days[].apps is over 90% of the payload and is never read by callers."""
 
-    raw = {
+    raw: dict[str, object] = {
         "data": [
             {
                 "advertId": 1,
@@ -785,6 +855,7 @@ def test_campaign_stats_daily_view_drops_only_the_platform_breakdown() -> None:
 
     trimmed = server._campaign_stats_view(raw, "daily")
 
+    assert isinstance(trimmed["data"], list)
     day = trimmed["data"][0]["days"][0]
     assert day == {"date": "2026-09-21", "sum": 10.0, "orders": 2}
     assert "boosterStats" not in trimmed["data"][0]
@@ -792,7 +863,9 @@ def test_campaign_stats_daily_view_drops_only_the_platform_breakdown() -> None:
 
 
 def test_campaign_stats_summary_view_keeps_campaign_totals_without_days() -> None:
-    raw = {"data": [{"advertId": 1, "sum": 10.0, "days": [{"date": "2026-09-21"}]}]}
+    raw: dict[str, object] = {
+        "data": [{"advertId": 1, "sum": 10.0, "days": [{"date": "2026-09-21"}]}]
+    }
 
     trimmed = server._campaign_stats_view(raw, "summary")
 
@@ -800,7 +873,9 @@ def test_campaign_stats_summary_view_keeps_campaign_totals_without_days() -> Non
 
 
 def test_campaign_stats_full_view_is_returned_untouched() -> None:
-    raw = {"data": [{"advertId": 1, "days": [{"date": "x", "apps": [{"appType": 1}]}]}]}
+    raw: dict[str, object] = {
+        "data": [{"advertId": 1, "days": [{"date": "x", "apps": [{"appType": 1}]}]}]
+    }
 
     assert server._campaign_stats_view(raw, "full") is raw
 
@@ -808,7 +883,7 @@ def test_campaign_stats_full_view_is_returned_untouched() -> None:
 def test_campaign_counts_summary_keeps_the_campaign_ids() -> None:
     """The IDs are the reason to call this tool, only changeTime is dropped."""
 
-    raw = {
+    raw: dict[str, object] = {
         "all": 2,
         "adverts": [
             {
@@ -825,12 +900,13 @@ def test_campaign_counts_summary_keeps_the_campaign_ids() -> None:
 
     trimmed = server._campaign_counts_view(raw, "summary")
 
+    assert isinstance(trimmed["adverts"], list)
     assert trimmed["adverts"][0]["campaign_ids"] == [11, 22]
     assert trimmed["all"] == 2
 
 
 def test_stock_products_summary_keeps_trade_metrics_and_drops_photos() -> None:
-    raw = {
+    raw: dict[str, object] = {
         "data": {
             "currency": "RUB",
             "items": [
@@ -854,6 +930,7 @@ def test_stock_products_summary_keeps_trade_metrics_and_drops_photos() -> None:
 
     trimmed = server._stock_products_view(raw, "summary")
 
+    assert isinstance(trimmed["data"], dict)
     item = trimmed["data"]["items"][0]
     assert "mainPhoto" not in item
     assert "avgOrdersByMonth" not in item["metrics"]

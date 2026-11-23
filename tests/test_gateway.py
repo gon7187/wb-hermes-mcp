@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import date
 from inspect import signature
+from typing import ClassVar
 
 import pytest
 from pydantic import BaseModel
@@ -86,7 +87,8 @@ def test_gateway_adapts_price_items_to_the_registered_sdk_request_model() -> Non
         {"items": [{"nmID": 100, "price": 999, "discount": 10}]},
     ) == {"task_id": 7}
     assert len(received) == 1
-    assert getattr(received[0], "model_dump")(by_alias=True) == {
+    assert isinstance(received[0], BaseModel)
+    assert received[0].model_dump(by_alias=True) == {
         "data": [{"nmID": 100, "price": 999, "discount": 10}]
     }
 
@@ -169,7 +171,8 @@ def test_gateway_adapts_empty_minus_phrases_as_an_explicit_clear() -> None:
     )
 
     request = arguments["v0_set_minus_norm_query_request"]
-    assert getattr(request, "norm_queries") == []
+    assert isinstance(request, BaseModel)
+    assert request.model_dump()["norm_queries"] == []
 
 
 def test_order_status_operation_is_registered_read_only_not_as_a_mutation() -> None:
@@ -220,7 +223,7 @@ def test_campaign_stats_uses_the_sdk_raw_response_when_generated_enum_is_stale()
     class UnderlyingResponse:
         status = 200
         reason = "OK"
-        headers: dict[str, str] = {}
+        headers: ClassVar[dict[str, str]] = {}
         released = False
         read_amount: int | None = None
 
@@ -304,7 +307,9 @@ def test_campaign_stats_maps_a_raw_429_without_exposing_the_body() -> None:
         ) -> RawResponse:
             return RawResponse()
 
-    gateway = WildberriesGateway("test-token", clients={"promotion": Promotion()})
+    gateway = WildberriesGateway(
+        "test-token", clients={"promotion": Promotion()}, sleep=lambda _: None
+    )
 
     with pytest.raises(WBError) as caught:
         gateway.read(
@@ -548,8 +553,9 @@ def test_manual_campaign_creation_defaults_to_search_and_recommendations() -> No
         mutation=True,
     )
     request = arguments["adv_v2_seacat_save_ad_post_request"]
+    assert isinstance(request, BaseModel)
 
-    assert getattr(request, "model_dump")(by_alias=True)["placement_types"] == [
+    assert request.model_dump(by_alias=True)["placement_types"] == [
         "search",
         "recommendations",
     ]
@@ -575,7 +581,8 @@ def test_stock_product_request_matches_the_legacy_monitor_contract() -> None:
     )
 
     request = arguments["table_item_request"]
-    assert getattr(request, "model_dump")(mode="json", by_alias=True) == {
+    assert isinstance(request, BaseModel)
+    assert request.model_dump(mode="json", by_alias=True) == {
         "nmIDs": None,
         "subjectID": None,
         "brandName": None,
@@ -600,7 +607,8 @@ def test_warehouse_stock_request_uses_the_current_sdk_pagination_fields() -> Non
     )
 
     request = arguments["inventory_request"]
-    assert getattr(request, "model_dump")(mode="json", by_alias=True) == {
+    assert isinstance(request, BaseModel)
+    assert request.model_dump(mode="json", by_alias=True) == {
         "nmIds": [123],
         "chrtIds": None,
         "limit": 250000,
@@ -618,7 +626,8 @@ def test_deposit_forwards_the_explicit_balance_source_in_rubles() -> None:
     )
 
     request = arguments["adv_v1_budget_deposit_post_request"]
-    body = getattr(request, "model_dump")(mode="json", by_alias=True)
+    assert isinstance(request, BaseModel)
+    body = request.model_dump(mode="json", by_alias=True)
     assert body["sum"] == 3000
     assert body["type"] == 1
 
@@ -685,7 +694,7 @@ def test_throttled_writes_are_never_retried() -> None:
     assert len(attempts) == 1
 
 
-def test_cluster_bids_are_sent_in_roubles_per_thousand_impressions() -> None:
+def test_cluster_bids_are_sent_in_minor_units_to_v1_endpoint() -> None:
     gateway = WildberriesGateway("test-token", clients={})
 
     _, arguments = gateway._validated_arguments(
@@ -696,17 +705,18 @@ def test_cluster_bids_are_sent_in_roubles_per_thousand_impressions() -> None:
                     "campaign_id": 77,
                     "nm_id": 99,
                     "norm_query": "кресло",
-                    "bid": 490,
+                    "bid_kopecks": 49015,
                 }
             ]
         },
         mutation=True,
     )
 
-    request = arguments["v0_set_norm_query_bids_request"]
-    body = getattr(request, "model_dump")(mode="json", by_alias=True)
-    assert body["bids"][0]["bid"] == 490
-    assert body["bids"][0]["norm_query"] == "кресло"
+    request = arguments["v1_set_norm_query_bids_request"]
+    assert isinstance(request, BaseModel)
+    body = request.model_dump(mode="json", by_alias=True)
+    assert body["bids"][0]["bidMinorUnits"] == 49015
+    assert body["bids"][0]["normQuery"] == "кресло"
 
 
 def test_cluster_bids_reject_a_non_positive_bid() -> None:
@@ -717,7 +727,12 @@ def test_cluster_bids_reject_a_non_positive_bid() -> None:
             "update_cluster_bids",
             {
                 "bids": [
-                    {"campaign_id": 77, "nm_id": 99, "norm_query": "кресло", "bid": 0}
+                    {
+                        "campaign_id": 77,
+                        "nm_id": 99,
+                        "norm_query": "кресло",
+                        "bid_kopecks": 0,
+                    }
                 ]
             },
         )
@@ -747,7 +762,8 @@ def test_placements_map_to_advert_ids_and_booleans() -> None:
     )
 
     request = arguments["adv_v0_auction_placements_put_request"]
-    body = getattr(request, "model_dump")(mode="json", by_alias=True)
+    assert isinstance(request, BaseModel)
+    body = request.model_dump(mode="json", by_alias=True)
     assert body == {
         "placements": [
             {"advert_id": 77, "placements": {"search": False, "recommendations": True}}

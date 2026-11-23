@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
+from time import monotonic
 from time import sleep as _default_sleep
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast
@@ -26,6 +28,8 @@ from wildberries_sdk import (
     rates,
     reports,
 )
+
+from .transport import instrument_client, request_policy, retry_after
 
 JsonValue: TypeAlias = (
     str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
@@ -67,43 +71,63 @@ class WBError(Exception):
         kind: str,
         message: str,
         retryable: bool,
+        diagnosis: dict[str, object] | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.operation = operation
         self.kind = kind
         self.message = message
         self.retryable = retryable
+        self.diagnosis = diagnosis
+        self.retry_after_seconds = retry_after_seconds
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "operation": self.operation,
             "kind": self.kind,
             "message": self.message,
             "retryable": self.retryable,
         }
+        if self.diagnosis is not None:
+            result["diagnosis"] = self.diagnosis
+        if self.retry_after_seconds is not None:
+            result["retry_after_seconds"] = self.retry_after_seconds
+        return result
 
 
 class _RawResponseStatusError(Exception):
-    """Carry only an HTTP status from a generated SDK raw response."""
+    """Carry only status, known classification phrases and safe retry delay."""
 
-    def __init__(self, status: int) -> None:
+    def __init__(self, status: int, body: bytes, headers: object) -> None:
         self.status = status
+        text = body[:16_384].decode("utf-8", errors="replace").lower()
+        self.body = " ".join(
+            phrase
+            for phrase in ("method is deprecated", "scope is not allowed")
+            if phrase in text
+        )
+        self.headers = {"Retry-After": retry_after(headers)}
         super().__init__("Wildberries returned an unsuccessful HTTP status.")
 
 
 def _read_raw_json_response(response: object) -> object:
-    """Decode an SDK raw response without relying on stale generated enums."""
-
+    """Decode bounded raw responses within the same retry/error boundary as HTTP."""
     transport = getattr(response, "response", response)
     read = getattr(transport, "read", None)
     release = getattr(transport, "release_conn", None)
     if not callable(read):
         raise TypeError("SDK raw response cannot be read")
     try:
-        body = read(MAX_RAW_RESPONSE_BYTES + 1)
         status = getattr(response, "status", None)
-        if isinstance(status, int) and not 200 <= status < 300:
-            raise _RawResponseStatusError(status)
+        unsuccessful = isinstance(status, int) and not 200 <= status < 300
+        body = read(16_385 if unsuccessful else MAX_RAW_RESPONSE_BYTES + 1)
+        if unsuccessful and isinstance(status, int):
+            raise _RawResponseStatusError(
+                status,
+                body if isinstance(body, bytes) else b"",
+                getattr(response, "headers", {}),
+            )
         if not isinstance(body, bytes) or len(body) > MAX_RAW_RESPONSE_BYTES:
             raise ValueError("SDK raw response has an invalid size")
         return json.loads(body)
@@ -530,6 +554,21 @@ def _adapt_campaign_id(payload: Mapping[str, object]) -> Mapping[str, object]:
     return {"id": _require_int(payload, "campaign_id")}
 
 
+def _adapt_campaigns_budgets(payload: Mapping[str, object]) -> Mapping[str, object]:
+    _allow_only(payload, {"campaign_ids"})
+    ids = _require_list(payload, "campaign_ids")
+    if not ids or len(ids) > 50 or any(type(i) is not int or i <= 0 for i in ids):
+        raise ValueError("campaign_ids must contain 1 to 50 positive integers")
+    return {"advert_ids": list(dict.fromkeys(ids))}
+
+
+def _adapt_single_budget(payload: Mapping[str, object]) -> Mapping[str, object]:
+    _allow_only(payload, {"campaign_id"})
+    return _adapt_campaigns_budgets(
+        {"campaign_ids": [_require_int(payload, "campaign_id")]}
+    )
+
+
 def _adapt_search_cluster_stats(payload: Mapping[str, object]) -> Mapping[str, object]:
     _allow_only(payload, {"date_from", "date_to", "items"})
     request = promotion.V1GetNormQueryStatsRequest.model_validate(
@@ -610,7 +649,7 @@ def _require_cluster_bid_items(
         raise ValueError("cluster bids exceed the documented maximum of 100")
     allowed = {"campaign_id", "nm_id", "norm_query"}
     if with_bid:
-        allowed = allowed | {"bid"}
+        allowed = allowed | {"bid_kopecks"}
     rows: list[dict[str, object]] = []
     for item in raw_bids:
         if not isinstance(item, Mapping):
@@ -622,21 +661,30 @@ def _require_cluster_bid_items(
             "norm_query": _require_str(item, "norm_query"),
         }
         if with_bid:
-            bid = _require_int(item, "bid")
+            bid = _require_int(item, "bid_kopecks")
             if bid <= 0:
                 raise ValueError("cluster bid must be positive")
-            # ponytail: WB takes normquery bids in whole roubles, not kopecks.
-            row["bid"] = bid
+            row["bid_kopecks"] = bid
         rows.append(row)
     return rows
 
 
 def _adapt_update_cluster_bids(payload: Mapping[str, object]) -> Mapping[str, object]:
     _allow_only(payload, {"bids"})
-    request = promotion.V0SetNormQueryBidsRequest.model_validate(
-        {"bids": _require_cluster_bid_items(payload, with_bid=True)}
+    request = promotion.V1SetNormQueryBidsRequest.model_validate(
+        {
+            "bids": [
+                {
+                    "advertId": row["advert_id"],
+                    "nmId": row["nm_id"],
+                    "normQuery": row["norm_query"],
+                    "bidMinorUnits": row["bid_kopecks"],
+                }
+                for row in _require_cluster_bid_items(payload, with_bid=True)
+            ]
+        }
     )
-    return {"v0_set_norm_query_bids_request": request}
+    return {"v1_set_norm_query_bids_request": request}
 
 
 def _adapt_reset_cluster_bids(payload: Mapping[str, object]) -> Mapping[str, object]:
@@ -811,6 +859,25 @@ def _adapt_financial_documents(payload: Mapping[str, object]) -> Mapping[str, ob
     if "end_date" in payload:
         arguments["end_time"] = payload["end_date"]
     return arguments
+
+
+def _adapt_item_rating(payload: Mapping[str, object]) -> Mapping[str, object]:
+    _allow_only(payload, {"nm_id", "date_from", "date_to"})
+    request = analytics.ItemRatingRequest.model_validate(
+        {
+            "currentPeriod": {
+                "start": _require_date(payload, "date_from"),
+                "end": _require_date(payload, "date_to"),
+            },
+            "nmIds": [_require_int(payload, "nm_id")],
+            "isNotIncludeNmsWithoutSales": False,
+            "onlyShadowedNms": False,
+            "orderBy": {"field": "feedbackRating", "mode": "desc"},
+            "limit": 1,
+            "offset": 0,
+        }
+    )
+    return {"item_rating_request": request}
 
 
 def _adapt_feedbacks(payload: Mapping[str, object]) -> Mapping[str, object]:
@@ -1248,8 +1315,13 @@ OPERATIONS: Final[Mapping[str, Operation]] = MappingProxyType(
         ),
         "campaign_budget": Operation(
             client="promotion",
-            method="adv_v1_budget_get",
-            payload_adapter=_adapt_campaign_id,
+            method="api_advert_v2_budget_single_post",
+            payload_adapter=_adapt_single_budget,
+        ),
+        "campaigns_budgets": Operation(
+            client="promotion",
+            method="api_advert_v2_budget_post",
+            payload_adapter=_adapt_campaigns_budgets,
         ),
         "search_cluster_stats": Operation(
             client="promotion",
@@ -1325,6 +1397,12 @@ OPERATIONS: Final[Mapping[str, Operation]] = MappingProxyType(
             client="finances",
             method="get_v1_documents_list",
             payload_adapter=_adapt_financial_documents,
+        ),
+        "item_rating": Operation(
+            client="analytics",
+            method="post_v2_item_rating_without_preload_content",
+            payload_adapter=_adapt_item_rating,
+            raw_json=True,
         ),
         "feedbacks": Operation(
             client="communications",
@@ -1402,7 +1480,7 @@ OPERATIONS: Final[Mapping[str, Operation]] = MappingProxyType(
         ),
         "update_cluster_bids": Operation(
             client="promotion",
-            method="adv_v0_normquery_bids_post",
+            method="post_v1_normquery_bids",
             mutation=True,
             payload_adapter=_adapt_update_cluster_bids,
         ),
@@ -1446,6 +1524,64 @@ OPERATIONS: Final[Mapping[str, Operation]] = MappingProxyType(
 )
 
 
+class CurrentPromotionApi(promotion.DefaultApi):
+    """Current read-only budget endpoint missing from the pinned generated SDK."""
+
+    def api_advert_v2_budget_post(self, advert_ids: list[int]) -> dict[str, object]:
+        """Read budgets. | Персональный | 1 мин | 20 запросов | 3 сек | 4 |
+        | Базовый | 1 ч | 4 запроса | 15 мин | 1 |
+        """
+        params = self.api_client.param_serialize(
+            method="POST",
+            resource_path="/api/advert/v2/budget",
+            path_params={},
+            query_params=[],
+            header_params={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            body={"advertIds": advert_ids},
+            post_params=[],
+            files={},
+            auth_settings=["HeaderApiKey"],
+            collection_formats={},
+            _host="https://advert-api.wildberries.ru",
+            _request_auth=None,
+        )
+        return _as_result(_read_raw_json_response(self.api_client.call_api(*params)))
+
+    def api_advert_v2_budget_single_post(
+        self, advert_ids: list[int]
+    ) -> dict[str, object]:
+        """Read one budget. | Персональный | 1 мин | 20 запросов | 3 сек | 4 |
+        | Базовый | 1 ч | 4 запроса | 15 мин | 1 |
+        """
+        response = self.api_advert_v2_budget_post(advert_ids)
+        rows = response.get("adverts")
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("advertId") == advert_ids[0]:
+                currency = row.get("currency")
+                if currency != "RUB":
+                    return {
+                        "total": None,
+                        "currency": currency,
+                        "reason": "WB currency is not RUB",
+                    }
+                if not isinstance(row.get("total"), int | float):
+                    return {
+                        "total": None,
+                        "currency": currency,
+                        "reason": "WB omitted budget.total",
+                        "source": "/api/advert/v2/budget",
+                    }
+                return {**row, "source": "/api/advert/v2/budget"}
+        return {
+            "total": None,
+            "reason": "WB omitted the requested campaign budget",
+            "source": "/api/advert/v2/budget",
+        }
+
+
 def _create_sdk_clients(token: str) -> dict[str, object]:
     """Create isolated generated SDK clients without issuing a request."""
 
@@ -1467,7 +1603,7 @@ def _create_sdk_clients(token: str) -> dict[str, object]:
         "reports": reports.DefaultApi(
             reports.ApiClient(reports.Configuration(api_key={"HeaderApiKey": token}))
         ),
-        "promotion": promotion.DefaultApi(
+        "promotion": CurrentPromotionApi(
             promotion.ApiClient(
                 promotion.Configuration(api_key={"HeaderApiKey": token})
             )
@@ -1532,12 +1668,62 @@ class WildberriesGateway:
             dict(clients) if clients is not None else _create_sdk_clients(token)
         )
         self._sleep = sleep if sleep is not None else _default_sleep
+        self._scope_mask: int | None = None
+        self._scope_categories: list[str] = []
+        self._token_type = "personal"
+        try:
+            encoded = token.split(".")[1]
+            claims = json.loads(
+                base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            )
+            mask = claims.get("s") if isinstance(claims, dict) else None
+            if type(mask) is int and 0 <= mask < 2**64:
+                self._scope_mask = mask
+                # Official JWT bit positions: dev.wildberries.ru/docs/openapi/api-information.
+                categories = {
+                    1: "content",
+                    2: "analytics",
+                    3: "prices",
+                    4: "marketplace",
+                    5: "statistics",
+                    6: "promotion",
+                    7: "feedbacks_questions",
+                    9: "buyers_chat",
+                    10: "supplies",
+                    11: "returns",
+                    12: "documents",
+                    13: "finance",
+                    16: "users",
+                }
+                self._scope_categories = [
+                    name for bit, name in categories.items() if mask & (1 << bit)
+                ]
+            if isinstance(claims, dict) and claims.get("acc") == 1:
+                self._token_type = "basic"
+        except (IndexError, ValueError, UnicodeDecodeError):
+            pass
 
     def read(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
         return self._invoke(operation, payload, mutation=False)
 
+    def read_once(
+        self, operation: str, payload: dict[str, object], timeout_sec: float
+    ) -> dict[str, object]:
+        """One bounded observation, without retries that could exceed a polling deadline."""
+        return self._invoke(
+            operation, payload, mutation=False, retry=False, timeout=timeout_sec
+        )
+
     def write(self, operation: str, payload: dict[str, object]) -> dict[str, object]:
         return self._invoke(operation, payload, mutation=True)
+
+    def write_once(
+        self, operation: str, payload: dict[str, object], timeout_sec: float
+    ) -> dict[str, object]:
+        """One bounded mutation attempt; never replay a business action."""
+        return self._invoke(
+            operation, payload, mutation=True, retry=False, timeout=timeout_sec
+        )
 
     def validate_write(self, operation: str, payload: dict[str, object]) -> None:
         """Validate a planned write without constructing a network request."""
@@ -1588,6 +1774,8 @@ class WildberriesGateway:
         payload: Mapping[str, object],
         *,
         mutation: bool,
+        retry: bool = True,
+        timeout: float | None = None,
     ) -> dict[str, object]:
         operation, arguments = self._validated_arguments(
             operation_name, payload, mutation=mutation
@@ -1610,13 +1798,31 @@ class WildberriesGateway:
                 retryable=False,
             )
 
+        started = monotonic()
         try:
             response = self._call_with_retry(
-                operation_name, method, arguments, mutation=mutation
+                operation_name,
+                method,
+                arguments,
+                mutation=mutation,
+                retry=retry,
+                timeout=timeout,
+                raw_json=operation.raw_json,
             )
-            if operation.raw_json:
-                response = _read_raw_json_response(response)
-        except WBError:
+        except WBError as error:
+            if (
+                mutation
+                and operation.client == "promotion"
+                and error.kind == "wb_rejected"
+            ):
+                error.diagnosis = self._diagnose_ad_write(
+                    operation_name,
+                    payload,
+                    error.diagnosis,
+                    timeout_sec=10
+                    if timeout is None
+                    else min(10, max(0, timeout - (monotonic() - started))),
+                )
             raise
         except Exception as error:
             raise self._sdk_error(operation_name, error) from None
@@ -1631,6 +1837,189 @@ class WildberriesGateway:
                 retryable=False,
             ) from error
 
+    def _diagnose_ad_write(
+        self,
+        operation: str,
+        payload: Mapping[str, object],
+        diagnosis: dict[str, object] | None,
+        timeout_sec: float = 10,
+    ) -> dict[str, object]:
+        """Collect bounded, fresh facts after rejection; diagnostics can never repeat a write."""
+        deadline = monotonic() + timeout_sec
+        result = dict(diagnosis or {})
+        result["observed_at"] = datetime.now().astimezone().isoformat()
+        campaign_ids: set[int] = set()
+        candidates = [payload]
+        for key in ("campaigns", "bids"):
+            rows = payload.get(key)
+            if isinstance(rows, list):
+                candidates.extend(row for row in rows if isinstance(row, Mapping))
+        for row in candidates:
+            value = row.get("campaign_id")
+            if type(value) is int:
+                campaign_ids.add(value)
+        if not campaign_ids:
+            result["unavailable"] = (
+                "No existing campaign ID is available for this operation."
+            )
+            return result
+
+        def observe(name: str, data: dict[str, object]) -> dict[str, object]:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise WBError(
+                    operation=name,
+                    kind="diagnosis_deadline",
+                    message="Diagnosis deadline reached.",
+                    retryable=False,
+                )
+            return self.read_once(name, data, timeout_sec=remaining)
+
+        facts: list[dict[str, object]] = []
+        for campaign_id in sorted(campaign_ids):
+            fact: dict[str, object] = {"campaign_id": campaign_id}
+            unavailable: dict[str, str] = {}
+            facts.append(fact)
+            try:
+                response = observe("get_campaign", {"campaign_id": campaign_id})
+                adverts = response.get("adverts", [])
+                matched = (
+                    [
+                        row
+                        for row in adverts
+                        if isinstance(row, dict) and row.get("id") == campaign_id
+                    ]
+                    if isinstance(adverts, list)
+                    else []
+                )
+                if len(matched) != 1:
+                    unavailable["campaign"] = (
+                        "Campaign was absent or ambiguous in fresh readback."
+                    )
+                    fact["unavailable"] = unavailable
+                    continue
+                campaign = matched[0]
+                status = campaign.get("status")
+                if type(status) is int:
+                    fact["status"] = status
+                else:
+                    unavailable["status"] = "Fresh response omitted campaign status."
+                settings = campaign.get("settings")
+                settings = settings if isinstance(settings, dict) else {}
+                placements = settings.get("placements")
+                if isinstance(placements, dict) and all(
+                    type(placements.get(key)) is bool
+                    for key in ("search", "recommendations")
+                ):
+                    fact["placements"] = {
+                        key: placements[key] for key in ("search", "recommendations")
+                    }
+                else:
+                    unavailable["placements"] = (
+                        "Fresh response omitted placement flags."
+                    )
+                if operation in {"start_campaign", "deposit_campaign_budget"}:
+                    try:
+                        budget = observe(
+                            "campaign_budget", {"campaign_id": campaign_id}
+                        )
+                        values = {
+                            key: value
+                            for key, value in budget.items()
+                            if key in {"cash", "netting", "total"}
+                            and type(value) in {int, float}
+                        }
+                        if values:
+                            fact["budget"] = values
+                        else:
+                            unavailable["budget"] = (
+                                "Fresh response omitted numeric budget."
+                            )
+                    except WBError as error:
+                        unavailable["budget"] = error.kind
+                if operation in {"update_bids", "update_cluster_bids"}:
+                    try:
+                        bids = payload.get("bids", [])
+                        nm_ids = (
+                            sorted(
+                                {
+                                    row["nm_id"]
+                                    for row in bids
+                                    if isinstance(row, dict)
+                                    and type(row.get("nm_id")) is int
+                                    and row.get("campaign_id", campaign_id)
+                                    == campaign_id
+                                }
+                            )
+                            if isinstance(bids, list)
+                            else []
+                        )
+                        payment = settings.get("payment_type")
+                        if (
+                            not nm_ids
+                            or len(nm_ids) > 100
+                            or not isinstance(payment, str)
+                            or payment not in {"cpm", "cpc"}
+                        ):
+                            unavailable["minimum_bids"] = (
+                                "Product IDs or payment type could not be established."
+                            )
+                        else:
+                            minimum = observe(
+                                "minimum_campaign_bids",
+                                {
+                                    "campaign_id": campaign_id,
+                                    "nm_ids": nm_ids,
+                                    "payment_type": payment,
+                                    "placement_types": ["search", "recommendation"],
+                                },
+                            )
+                            rows = minimum.get("bids", [])
+                            minimum_rows: list[dict[str, object]] = []
+                            if isinstance(rows, list):
+                                for row in rows:
+                                    if (
+                                        not isinstance(row, dict)
+                                        or row.get("nm_id") not in nm_ids
+                                    ):
+                                        continue
+                                    entries = row.get("bids", [])
+                                    if isinstance(entries, list):
+                                        for entry in entries:
+                                            if (
+                                                isinstance(entry, dict)
+                                                and type(entry.get("value")) is int
+                                                and isinstance(entry.get("type"), str)
+                                                and entry.get("type")
+                                                in {
+                                                    "search",
+                                                    "recommendation",
+                                                    "combined",
+                                                }
+                                            ):
+                                                minimum_rows.append(
+                                                    {
+                                                        "nm_id": row["nm_id"],
+                                                        "placement": entry["type"],
+                                                        "value": entry["value"],
+                                                        "unit": "kopecks",
+                                                    }
+                                                )
+                            if minimum_rows:
+                                fact["minimum_bids"] = minimum_rows
+                            else:
+                                unavailable["minimum_bids"] = (
+                                    "Fresh response omitted numeric minimum bids."
+                                )
+                    except WBError as error:
+                        unavailable["minimum_bids"] = error.kind
+            except WBError as error:
+                unavailable["campaign"] = error.kind
+            if unavailable:
+                fact["unavailable"] = unavailable
+        result["campaigns"] = facts
+        return result
+
     def _call_with_retry(
         self,
         operation_name: str,
@@ -1638,6 +2027,9 @@ class WildberriesGateway:
         arguments: Mapping[str, object],
         *,
         mutation: bool,
+        retry: bool = True,
+        timeout: float | None = None,
+        raw_json: bool = False,
     ) -> object:
         """Call an SDK method, retrying throttled reads with linear backoff.
 
@@ -1648,11 +2040,23 @@ class WildberriesGateway:
         attempt = 0
         while True:
             try:
-                return method(**arguments)
+                response = method(**arguments)
+                return _read_raw_json_response(response) if raw_json else response
             except Exception as error:
                 wrapped = self._sdk_error(operation_name, error)
+                if wrapped.kind == "token_scope":
+                    wrapped.diagnosis = {
+                        "scope_mask": self._scope_mask,
+                        "enabled_categories": self._scope_categories,
+                        "read_only": bool(self._scope_mask & (1 << 30))
+                        if self._scope_mask is not None
+                        else None,
+                        "required_category": OPERATIONS[operation_name].client,
+                        "action": "Check that the token permits the required API category.",
+                    }
                 if (
                     mutation
+                    or not retry
                     or not wrapped.retryable
                     or attempt >= RETRY_ATTEMPTS
                     or wrapped.kind not in _RETRYABLE_KINDS
@@ -1666,7 +2070,9 @@ class WildberriesGateway:
                 base = (
                     SLOW_RATE_LIMIT_DELAY_SECONDS if slow else RETRY_BASE_DELAY_SECONDS
                 )
-                self._sleep(base * attempt)
+                self._sleep(
+                    max(base * attempt, retry_after(getattr(error, "headers", {})))
+                )
 
     @staticmethod
     def _sdk_error(operation: str, error: Exception) -> WBError:
@@ -1678,6 +2084,7 @@ class WildberriesGateway:
                 kind="rate_limited",
                 message="Wildberries rate limit reached; retry later.",
                 retryable=True,
+                retry_after_seconds=retry_after(getattr(error, "headers", {})) or None,
             )
         if isinstance(status, int) and status >= 500:
             return WBError(
@@ -1686,12 +2093,39 @@ class WildberriesGateway:
                 message="Wildberries service is temporarily unavailable; retry later.",
                 retryable=True,
             )
+        body = str(getattr(error, "body", ""))[:16_384].lower()
+        if status == 404 and "deprecated" in body:
+            return WBError(
+                operation=operation,
+                kind="deprecated_on_wb",
+                message="This method is deprecated on Wildberries; use its current replacement.",
+                retryable=False,
+            )
+        if status == 403 and "scope is not allowed" in body:
+            return WBError(
+                operation=operation,
+                kind="token_scope",
+                message="The token does not permit this Wildberries API category.",
+                retryable=False,
+                diagnosis={"action": "Check token category permissions."},
+            )
         if isinstance(status, int) and 400 <= status < 500:
             return WBError(
                 operation=operation,
-                kind="request_rejected",
-                message="Wildberries rejected this request; review the payload.",
+                kind="wb_rejected",
+                message="Wildberries rejected this request; inspect the operation preconditions.",
                 retryable=False,
+                diagnosis={
+                    "http_status": status,
+                    "checks": [
+                        "minimum_bids",
+                        "placements",
+                        "campaign_status",
+                        "campaign_budget",
+                    ],
+                }
+                if OPERATIONS.get(operation, Operation("", "")).client == "promotion"
+                else {"http_status": status, "checks": ["payload", "resource_state"]},
             )
         if (
             status == 0
@@ -1706,7 +2140,7 @@ class WildberriesGateway:
             )
         return WBError(
             operation=operation,
-            kind="sdk_error",
-            message="Wildberries SDK request failed.",
+            kind="response_unverified",
+            message="The SDK response could not be verified; read back state before repeating a write.",
             retryable=False,
         )
