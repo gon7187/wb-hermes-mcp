@@ -276,7 +276,7 @@ def test_forecast_keeps_paused_campaigns_from_spending_and_propagates_unknowns()
             response["adverts"][0]["status"] = 11
         return response
 
-    result = forecast(paused, ForecastPayload(days=7))
+    result = forecast(paused, ForecastPayload(days=7, campaign_ids=[1]))
     assert result["campaigns"][0]["daily_spend"] == 17.64
     assert result["campaigns"][0]["forecast_spend"] == 0
     assert result["campaigns"][0]["days_to_zero"] is None

@@ -4740,7 +4740,19 @@ def create_server(
     mcp.register_payload_input(
         "wb_changes_journal", JournalDateRangePayload, required=False
     )
-    register_analytics(mcp, read_tool)
+
+    def composite_read_once(
+        operation: str, payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        once = getattr(wb_gateway, "read_once", None)
+        if not callable(once):
+            return read_tool(operation, payload)
+        try:
+            return cast(dict[str, Any], once(operation, payload, timeout))
+        except WBError as error:
+            return _gateway_error(error)
+
+    register_analytics(mcp, read_tool, read_once=composite_read_once)
     return mcp
 
 

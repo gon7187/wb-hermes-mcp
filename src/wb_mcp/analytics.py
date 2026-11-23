@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from time import monotonic
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
@@ -52,6 +53,7 @@ class DiagnosePayload(Input):
 
 
 class ForecastPayload(Input):
+    scope: Literal["active_with_budget", "all"] = "active_with_budget"
     days: StrictInt = Field(default=7, ge=1, le=31)
     campaign_ids: list[StrictInt] | None = Field(
         default=None, min_length=1, max_length=50
@@ -511,44 +513,9 @@ def stocks_by_nm(
 
 
 def forecast(read: Reader, payload: ForecastPayload) -> dict[str, Any]:
-    result = portfolio(read, PortfolioPayload(campaign_ids=payload.campaign_ids))
-    if result.get("ok") is False:
-        return result
-    rows = []
-    for row in result.get("campaigns", []):
-        daily = ratio(row["spend"], 7)
-        projected = (
-            round(row["spend"] / 7 * payload.days, 2)
-            if row["spend"] is not None
-            else None
-        )
-        if row["status"] == 11:
-            projected = 0.0
-        elif row["status"] != 9:
-            projected = None
-        rows.append(
-            {
-                "campaign_id": row["campaign_id"],
-                "daily_spend": daily,
-                "forecast_spend": projected,
-                "budget_left": row["budget_left"],
-                "days_to_zero": row["days_left"] if row["status"] == 9 else None,
-                "status": row["status"],
-            }
-        )
-    return {
-        **stamp(),
-        "days": payload.days,
-        "basis": result.get("period"),
-        "campaigns": rows,
-        "totals": {
-            k: total(rows, k) for k in ("daily_spend", "forecast_spend", "budget_left")
-        },
-        "assumption": "Daily spend = last 7 closed calendar days / 7; running campaigns continue at that rate, paused spend 0; no deposits/status changes; not a guarantee",
-        "null_reason": "WB input missing or zero spend makes depletion undefined",
-        "source": result.get("source"),
-        "error": result.get("error"),
-    }
+    from .forecast import forecast as build_forecast
+
+    return build_forecast(read, payload)
 
 
 def diagnose(read: Reader, payload: DiagnosePayload) -> dict[str, Any]:
@@ -695,7 +662,39 @@ def diagnose(read: Reader, payload: DiagnosePayload) -> dict[str, Any]:
     }
 
 
-def register_analytics(mcp: Any, read: Reader) -> None:
+def bounded_reader(
+    read: Reader,
+    read_once: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> Reader:
+    """Share one 50-second observation budget across a composite's SDK calls."""
+    deadline = monotonic() + 50
+
+    def observe(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return {
+                "ok": False,
+                "error": {
+                    "kind": "observation_deadline",
+                    "operation": operation,
+                    "message": "Composite observation budget exhausted; narrow campaign_ids and retry",
+                    "retryable": False,
+                },
+            }
+        return (
+            read_once(operation, payload, remaining)
+            if read_once is not None
+            else read(operation, payload)
+        )
+
+    return observe
+
+
+def register_analytics(
+    mcp: Any,
+    read: Reader,
+    read_once: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+) -> None:
     definitions = [
         (
             "wb_portfolio_overview",
@@ -723,7 +722,7 @@ def register_analytics(mcp: Any, read: Reader) -> None:
             ForecastPayload,
             forecast,
             False,
-            "Linear spending forecast using 7 closed days; includes depletion assumptions.",
+            "Depletion forecast: default active_with_budget ranks all eligible and returns the lowest 9; totals cover all eligible, scope=all capped at9, explicit IDs override.",
         ),
         (
             "wb_get_card",
@@ -751,9 +750,14 @@ def register_analytics(mcp: Any, read: Reader) -> None:
 
     for name, model, handler, required, description in definitions:
         # Keep closure bindings out of the MCP function schema.
-        def bind(model, handler):
+        def bind(model, handler, name):
             def tool(payload: object = None) -> dict[str, Any]:
-                return handler(read, model.model_validate(payload or {}))
+                reader = (
+                    bounded_reader(read, read_once)
+                    if name in {"wb_spend_forecast", "wb_campaign_diagnose"}
+                    else read
+                )
+                return handler(reader, model.model_validate(payload or {}))
 
             return tool
 
@@ -762,5 +766,5 @@ def register_analytics(mcp: Any, read: Reader) -> None:
             description=description,
             annotations=READ_ANNOTATIONS,
             structured_output=True,
-        )(bind(model, handler))
+        )(bind(model, handler, name))
         mcp.register_payload_input(name, model, required=required)
