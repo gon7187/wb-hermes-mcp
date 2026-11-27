@@ -85,6 +85,12 @@ class ChangeStore:
             self._used.discard(plan.confirmation_id)
             self._plans[plan.confirmation_id] = plan
 
+    def operation_for(self, confirmation_id: str) -> str | None:
+        """Inspect the kind of a plan without spending its confirmation."""
+        with self._lock:
+            plan = self._plans.get(confirmation_id)
+            return plan.operation if plan is not None else None
+
     def consume(self, confirmation_id: str) -> ChangePlan:
         with self._lock:
             plan = self._plans.pop(confirmation_id, None)

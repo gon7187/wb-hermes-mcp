@@ -950,3 +950,106 @@ def test_stock_products_summary_keeps_trade_metrics_and_drops_photos() -> None:
     assert "avgOrdersByMonth" not in item["metrics"]
     assert item["metrics"]["ordersSum"] == 300
     assert item["metrics"]["minPrice"] == 100
+
+
+@pytest.mark.anyio
+async def test_seller_profile_preserves_seller_work_and_rejects_old_ad_confirmations(
+    monkeypatch,
+):
+    from wb_mcp.changes import ChangeStore
+    from wb_mcp.writes import WriteLedger
+
+    gateway = RecordingGateway()
+    store = ChangeStore()
+    full = server.create_server(token="test-token", gateway=gateway, change_store=store)
+    full_names = {t.name for t in await full.list_tools()}
+    ad = store.create("deposit_campaign_budget", {"campaign_id": 1, "amount": 5000})
+    saved_ad = store.create("pause_campaign", {"campaign_id": 1})
+    store.consume(saved_ad.confirmation_id)
+    ledger = WriteLedger()
+    ledger.record(
+        saved_ad.confirmation_id,
+        saved_ad.operation,
+        saved_ad.payload,
+        {"status": "pending"},
+    )
+    monkeypatch.setenv("WB_MCP_SCOPE", "seller")
+    scoped = server.create_server(
+        token="test-token", gateway=gateway, change_store=store
+    )
+    allowed = {t.name for t in await scoped.list_tools()}
+    expected_ads = {
+        "wb_list_campaigns",
+        "wb_get_campaign_counts",
+        "wb_get_campaign",
+        "wb_get_campaign_stats",
+        "wb_get_campaign_spend_history",
+        "wb_get_campaign_bids",
+        "wb_get_minimum_campaign_bids",
+        "wb_get_campaign_budget",
+        "wb_get_search_cluster_stats",
+        "wb_get_search_clusters",
+        "wb_get_minus_phrases",
+        "wb_get_cluster_bids",
+        "wb_get_adv_balance",
+        "wb_get_budget_deposits",
+        "wb_plan_update_campaign",
+        "wb_plan_update_bids",
+        "wb_plan_update_minus_phrases",
+        "wb_audit_campaigns",
+        "wb_plan_update_placements",
+        "wb_plan_update_cluster_bids",
+        "wb_plan_reset_cluster_bids",
+        "wb_plan_deposit_campaign_budget",
+        "wb_portfolio_overview",
+        "wb_campaign_diagnose",
+        "wb_get_campaigns_budgets",
+        "wb_spend_forecast",
+    }
+    assert full_names - allowed == expected_ads and allowed <= full_names
+    async with create_connected_server_and_client_session(
+        scoped, raise_exceptions=True
+    ) as client:
+        read = await client.call_tool("wb_get_balance", {})
+        assert read.structuredContent and not read.isError
+        proposal = await client.call_tool(
+            "wb_plan_set_prices", {"payload": {"items": [{"nmID": 1, "price": 2000}]}}
+        )
+        assert proposal.structuredContent
+        price_id = proposal.structuredContent["confirmation_id"]
+        gateway.calls.clear()
+        attempted = await client.call_tool("wb_get_campaign_stats", {})
+        assert (
+            attempted.isError or (attempted.structuredContent or {}).get("ok") is False
+        )
+        for ad_id in (ad.confirmation_id, saved_ad.confirmation_id):
+            for name, args in (
+                ("wb_apply_change", {"confirmation_id": ad_id}),
+                ("wb_apply_changes", {"confirmation_ids": [price_id, ad_id]}),
+            ):
+                response = await client.call_tool(name, args)
+                assert (
+                    response.structuredContent
+                    and response.structuredContent["ok"] is False
+                )
+        assert not gateway.calls
+        run = await client.call_tool(
+            "wb_apply_changes", {"confirmation_ids": [price_id], "scope": "seller"}
+        )
+        assert run.structuredContent
+        assert [op for kind, op, _ in gateway.calls if kind == "write"] == [
+            "set_prices"
+        ]
+    async with create_connected_server_and_client_session(
+        full, raise_exceptions=True
+    ) as client:
+        gateway.calls.clear()
+        wrong_profile = await client.call_tool(
+            "wb_apply_change",
+            {"confirmation_id": ad.confirmation_id, "scope": "seller"},
+        )
+        assert (
+            wrong_profile.isError
+            or (wrong_profile.structuredContent or {}).get("ok") is False
+        )
+        assert not gateway.calls
