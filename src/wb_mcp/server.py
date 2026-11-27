@@ -33,7 +33,7 @@ from .audit import as_list, as_map
 from .audit import audit as run_audit
 from .changes import ChangePlan, ChangeStore, ConfirmationError, ConfirmationExpired
 from .describe import schema_help
-from .gateway import WBError, WildberriesGateway
+from .gateway import OPERATIONS, WBError, WildberriesGateway
 from .shaping import aggregate_clusters, closed_date, closed_through, shape_result
 from .writes import (
     STATUS_WAIT_LIMIT,
@@ -648,6 +648,7 @@ class UpdateSupplyPayload(PayloadModel):
 
 
 class ApplyChangeInput(PayloadModel):
+    scope: Literal["seller"] | None = None
     confirmation_id: StrictStr = Field(
         description="Одноразовый ID подтверждаемого плана.",
         examples=["f0f4b2d2-6b4b-4cc4-8df2-f8bd8416dc3a"],
@@ -655,6 +656,7 @@ class ApplyChangeInput(PayloadModel):
 
 
 class ApplyChangesInput(PayloadModel):
+    scope: Literal["seller"] | None = None
     confirmation_ids: list[StrictStr] = Field(
         min_length=1,
         max_length=50,
@@ -1428,6 +1430,67 @@ _ADS_WRITE_TOOLS = frozenset(
 )
 
 
+_SELLER_TOOLS = frozenset(
+    {
+        "wb_apply_change",
+        "wb_apply_changes",
+        "wb_changes_journal",
+        "wb_describe_operation",
+        "wb_get_balance",
+        "wb_get_card",
+        "wb_get_card_schema",
+        "wb_get_order_statuses",
+        "wb_get_order_stickers",
+        "wb_get_report_status",
+        "wb_get_sales_funnel",
+        "wb_get_search_queries",
+        "wb_get_seller_profile",
+        "wb_get_stock_analytics",
+        "wb_get_stock_products",
+        "wb_get_stocks",
+        "wb_get_stocks_by_nm",
+        "wb_get_supply",
+        "wb_get_supply_barcode",
+        "wb_get_tariffs",
+        "wb_get_warehouses",
+        "wb_get_wb_warehouse_stocks",
+        "wb_list_card_errors",
+        "wb_list_cards",
+        "wb_list_chat_events",
+        "wb_list_chats",
+        "wb_list_feedbacks",
+        "wb_list_financial_documents",
+        "wb_list_new_orders",
+        "wb_list_orders",
+        "wb_list_prices",
+        "wb_list_questions",
+        "wb_list_sales",
+        "wb_list_supplies",
+        "wb_list_tags",
+        "wb_list_warehouses",
+        "wb_plan_cancel_order",
+        "wb_plan_create_supply",
+        "wb_plan_manage_warehouse",
+        "wb_plan_reply_feedback",
+        "wb_plan_reply_question",
+        "wb_plan_save_media",
+        "wb_plan_send_chat_message",
+        "wb_plan_set_prices",
+        "wb_plan_set_stocks",
+        "wb_plan_start_report",
+        "wb_plan_update_cards",
+        "wb_plan_update_supply",
+        "wb_request_log",
+    }
+)
+_SELLER_WRITES = frozenset(
+    name
+    for name, operation in OPERATIONS.items()
+    if operation.mutation
+    and operation.client in {"items", "orders_fbs", "analytics", "communications"}
+)
+
+
 def _profile_includes(profile: str, name: str) -> bool:
     if profile == "full":
         return True
@@ -1470,15 +1533,21 @@ class SafeFastMCP(FastMCP):
     def __init__(self, name: str) -> None:
         self._input_specs: dict[str, ToolInputSpec] = {}
         self._read_tools: set[str] = set()
+        self.seller_only = os.getenv("WB_MCP_SCOPE") == "seller"
         self._profile = os.getenv("WB_MCP_TOOLSET", "ads_read")
         if self._profile not in {"ads_read", "ads", "cards", "finance", "full"}:
             raise ValueError("Unknown WB_MCP_TOOLSET profile")
         super().__init__(name)
         self._mcp_server.version = SERVER_VERSION
 
+    def _includes(self, name: str) -> bool:
+        return _profile_includes(self._profile, name) and (
+            not self.seller_only or name in _SELLER_TOOLS
+        )
+
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         name = kwargs.get("name", "")
-        if not _profile_includes(self._profile, name):
+        if not self._includes(name):
             return lambda function: function
         annotations = kwargs.get("annotations")
         if annotations is not None and annotations.readOnlyHint:
@@ -1546,7 +1615,7 @@ class SafeFastMCP(FastMCP):
         ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        if not _profile_includes(self._profile, name):
+        if not self._includes(name):
             return _safe_call_result(_validation_error())
         arguments = dict(arguments)
         spec = self._input_specs.get(name)
@@ -4467,6 +4536,29 @@ def create_server(
             "verification": {"missing": missing, "not_removed": leftover},
         }
 
+    def seller_scope_error(
+        ids: list[str], scope: str | None
+    ) -> dict[str, object] | None:
+        # A caller can require this profile even if the launch configuration drifted.
+        if not mcp.seller_only and scope is None:
+            return None
+        for confirmation_id in ids:
+            if confirmation_id in pending:
+                operation = pending[confirmation_id].operation
+            else:
+                saved = executor.ledger.lookup(confirmation_id)
+                operation = saved[0] if saved else plans.operation_for(confirmation_id)
+            if operation not in _SELLER_WRITES:
+                return {
+                    "ok": False,
+                    "status": "not_attempted",
+                    "error": {
+                        "kind": "unconfirmed_seller_operation",
+                        "message": "Не найден подтверждённый план нерекламной операции продавца.",
+                    },
+                }
+        return None
+
     def _apply_one(confirmation_id: str) -> dict[str, object]:
         saved = executor.ledger.lookup(confirmation_id)
         if saved is not None and confirmation_id not in pending:
@@ -4551,13 +4643,19 @@ def create_server(
         annotations=APPLY_ANNOTATIONS,
         structured_output=True,
     )
-    def wb_apply_change(confirmation_id: object = None) -> dict[str, object]:
+    def wb_apply_change(
+        confirmation_id: object = None, scope: object = None
+    ) -> dict[str, object]:
         parsed = _parse_payload(
-            {"confirmation_id": confirmation_id}, ApplyChangeInput, optional=False
+            {"confirmation_id": confirmation_id, "scope": scope},
+            ApplyChangeInput,
+            optional=False,
         )
         if parsed is None:
             return _validation_error()
-        return redact(_apply_one(cast(ApplyChangeInput, parsed).confirmation_id))
+        request = cast(ApplyChangeInput, parsed)
+        error = seller_scope_error([request.confirmation_id], request.scope)
+        return error if error else redact(_apply_one(request.confirmation_id))
 
     @mcp.tool(
         name="wb_apply_changes",
@@ -4569,16 +4667,22 @@ def create_server(
         annotations=APPLY_ANNOTATIONS,
         structured_output=True,
     )
-    def wb_apply_changes(confirmation_ids: object = None) -> dict[str, object]:
+    def wb_apply_changes(
+        confirmation_ids: object = None, scope: object = None
+    ) -> dict[str, object]:
         parsed = _parse_payload(
-            {"confirmation_ids": confirmation_ids}, ApplyChangesInput, optional=False
+            {"confirmation_ids": confirmation_ids, "scope": scope},
+            ApplyChangesInput,
+            optional=False,
         )
         if parsed is None:
             return _validation_error()
+        request = cast(ApplyChangesInput, parsed)
+        error = seller_scope_error(request.confirmation_ids, request.scope)
+        if error:
+            return error
         results: list[dict[str, object]] = []
-        for index, confirmation_id in enumerate(
-            cast(ApplyChangesInput, parsed).confirmation_ids
-        ):
+        for index, confirmation_id in enumerate(request.confirmation_ids):
             if index:
                 # ponytail: fixed 1.1 s gap fits WB's 1 rps write limits; no queue.
                 time.sleep(min(1.1, remaining_seconds()))
